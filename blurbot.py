@@ -98,6 +98,50 @@ def _compute_hsv_hist(frame: np.ndarray) -> np.ndarray:
     cv2.normalize(hist, hist, alpha=0.0, beta=1.0, norm_type=cv2.NORM_MINMAX)
     return hist
 
+def _person_appearance_hist(frame: np.ndarray, xyxy, person_mask=None):
+    """هيستوجرام HSV للشخص داخل صندوقه، مع استخدام قناع الشخص لاستبعاد الخلفية."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = [int(round(float(v))) for v in xyxy]
+    x1, x2 = max(0, min(w - 1, x1)), max(1, min(w, x2))
+    y1, y2 = max(0, min(h - 1, y1)), max(1, min(h, y2))
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+
+    hist_mask = None
+    if person_mask is not None:
+        try:
+            if person_mask.shape[:2] != (h, w):
+                person_mask = cv2.resize(
+                    person_mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST
+                )
+            hist_mask = (person_mask[y1:y2, x1:x2] > 0).astype(np.uint8) * 255
+            if int(np.count_nonzero(hist_mask)) < 80:
+                hist_mask = None
+        except Exception:
+            hist_mask = None
+
+    hist = cv2.calcHist([hsv], [0, 1], hist_mask, [24, 16], [0, 180, 0, 256])
+    if hist is None or float(hist.sum()) <= 0:
+        return None
+    cv2.normalize(hist, hist, alpha=1.0, norm_type=cv2.NORM_L1)
+    return hist
+
+
+def _appearance_distance(hist_a, hist_b) -> float:
+    """مسافة Bhattacharyya بين مظهري شخصين؛ 0 متطابق و1 اختلاف كبير."""
+    if hist_a is None or hist_b is None:
+        return 0.0
+    try:
+        return float(cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_BHATTACHARYYA))
+    except Exception:
+        return 0.0
+
+
 def is_scene_cut(prev_hist: np.ndarray, curr_frame: np.ndarray, threshold: float = SCENE_CUT_THRESHOLD):
     """إرجاع (True, curr_hist) إذا حصل انتقال مفاجئ في الكادر مقارنة بالفريم السابق."""
     curr_hist = _compute_hsv_hist(curr_frame)
@@ -257,6 +301,22 @@ def refine_person_mask(combined_mask: np.ndarray) -> np.ndarray:
     dilated = cv2.dilate(closed, dilate_kernel, iterations=1)
     soft = cv2.GaussianBlur(dilated, (15, 15), 0).astype(np.float32) / 255.0
     return np.clip(soft, 0.0, 1.0)
+
+def _mask_iou_small(a, b) -> float:
+    """تشابه (IoU) بين قناعين بعد تصغيرهما لحجم موحد؛ لمعرفة هل هو نفس الشكل في نفس المكان."""
+    try:
+        a2 = np.asarray(a)
+        b2 = np.asarray(b)
+        if a2.ndim > 2:
+            a2 = a2[..., 0]
+        if b2.ndim > 2:
+            b2 = b2[..., 0]
+        sa = cv2.resize(a2.astype(np.float32), (96, 54), interpolation=cv2.INTER_AREA) > 0.15
+        sb = cv2.resize(b2.astype(np.float32), (96, 54), interpolation=cv2.INTER_AREA) > 0.15
+        union = float(np.logical_or(sa, sb).sum())
+        return float(np.logical_and(sa, sb).sum()) / union if union > 0 else 0.0
+    except Exception:
+        return 0.0
 
 def _prepare_filled_mask(mask_2d, fh: int, fw: int):
     """تحويل قناع ثنائي الأبعاد إلى قناع متوسع بحجم (fh, fw) أو إرجاع None إذا كان فارغاً."""
@@ -632,19 +692,57 @@ def compute_occurrence_segment(
     )
     return nearest_s, nearest_e
 
-def _collect_other_tracked_masks_for_frame(
+def _collect_other_tracked_entries_for_frame(
     frame_records: dict,
     frame_num: int,
     current_key,
     known_keys: set,
 ):
-    """جمع أقنعة العناصر الأخرى المرصودة في القائمة ضمن نفس الفريم لاستثنائها/تظليلها بالأخضر."""
+    """إرجاع قائمة بالأزواج (track_key, bin_mask) للعناصر الأخرى المرصودة في نفس الفريم."""
     recs = frame_records.get(frame_num, [])
-    other_masks = []
+    other_entries = []
+    seen_tids = set()
     for tid, _is_untracked, bin_mask in recs:
-        if tid != current_key and tid in known_keys and bin_mask is not None:
-            other_masks.append(bin_mask)
-    return other_masks
+        if tid != current_key and tid in known_keys and tid not in seen_tids and bin_mask is not None:
+            seen_tids.add(tid)
+            other_entries.append((tid, bin_mask))
+    return other_entries
+
+def _ensure_all_tracked_in_preview(
+    frame_records: dict,
+    raw_frames_cache: dict,
+    first_seen_preview: dict,
+    width: int,
+    height: int,
+    fps: float,
+):
+    """ضمان وجود إدخال معاينة لكل track_key مسجل في frame_records حتى لا يُستبعد أي عنصر."""
+    for f_num in sorted(frame_records.keys()):
+        recs = frame_records[f_num]
+        base_f = raw_frames_cache.get(f_num)
+        for tid, is_untr, bin_mask in recs:
+            if tid in first_seen_preview:
+                continue
+            m_full = cv2.resize(
+                bin_mask.astype(np.float32),
+                (width, height),
+                interpolation=cv2.INTER_NEAREST
+            )
+            prev_img = (
+                build_object_frame_preview(base_f, m_full)
+                if base_f is not None
+                else np.zeros((max(PREVIEW_MIN_SIDE, height), max(PREVIEW_MIN_SIDE, width), 3), dtype=np.uint8)
+            )
+            first_seen_preview[tid] = {
+                "body": None,
+                "preview": prev_img,
+                "quality_score": float(np.sum(bin_mask > 0)),
+                "center": (0.5, 0.5),
+                "frame_num": f_num,
+                "sec": round(f_num / fps, 2),
+                "is_untracked": is_untr,
+                "mask_2d": m_full,
+            }
 
 async def Process_Video_Pro_Segmentation(
     client: Client,
@@ -705,6 +803,12 @@ async def Process_Video_Pro_Segmentation(
         collected_samples = {}       # track_key -> list of sample dicts
         first_seen_preview = {}      # track_key -> best preview dict for "all" mode
         last_sample_frame = {}       # track_key -> last frame index sampled
+
+        # طبقة تحقق إضافية لهوية ByteTrack باستخدام فجوة التتبع ومظهر الشخص.
+        # تحفظ كل جيل كهوية مستقلة حتى لا يرث شخص جديد قرار الشخص السابق.
+        track_identity_state = {}     # (scene_epoch, raw_tid) -> {last_frame, generation}
+        TRACK_ID_REUSE_GAP_FRAMES = max(2, int(round(fps * 1.5)))
+
         untracked_buckets = []
         next_untracked_id = -1000
         sample_interval_frames = max(1, int(round(fps * SAMPLE_INTERVAL_SEC)))
@@ -766,18 +870,91 @@ async def Process_Video_Pro_Segmentation(
             )
             t_stage1_track += time.perf_counter() - t0_track
 
-            if results and results[0].masks is not None:
-                masks = results[0].masks.data.cpu().numpy()
+            if results and results[0].boxes is not None and len(results[0].boxes) > 0:
                 boxes = results[0].boxes
-                raw_ids = boxes.id.int().cpu().tolist() if (boxes is not None and boxes.id is not None) else []
+                cls_list = boxes.cls.int().cpu().tolist() if boxes.cls is not None else []
+                xyxy_list = boxes.xyxy.cpu().numpy()
+                raw_ids = boxes.id.int().cpu().tolist() if boxes.id is not None else []
+                seg_masks = results[0].masks.data.cpu().numpy() if results[0].masks is not None else None
 
                 records_this_frame = []
-                for idx, m in enumerate(masks):
+                mh, mw = (
+                    (seg_masks.shape[1], seg_masks.shape[2])
+                    if seg_masks is not None and len(seg_masks) > 0
+                    else (max(1, height // 2), max(1, width // 2))
+                )
+
+                for idx in range(len(xyxy_list)):
+                    if cls_list and idx < len(cls_list) and cls_list[idx] != 0:
+                        continue
+
                     raw_tid = raw_ids[idx] if idx < len(raw_ids) else -1
-                    bin_mask = (m > 0.30).astype(np.uint8)
                     is_untracked = raw_tid < 0
-                    # ربط المعرف بحقبة المشهد الحالية لتجنب دمج أشخاص من مشاهد مختلفة
-                    track_key = (scene_epoch, raw_tid)
+
+                    if seg_masks is not None and idx < len(seg_masks):
+                        bin_mask = (seg_masks[idx] > 0.20).astype(np.uint8)
+                    else:
+                        bin_mask = np.zeros((mh, mw), dtype=np.uint8)
+
+                    # احتياطي: تحويل الصندوق إلى قناع إذا كان القناع فارغاً أو مفقوداً
+                    if not np.any(bin_mask > 0):
+                        x1, y1, x2, y2 = xyxy_list[idx]
+                        bx1 = max(0, min(mw - 1, int(round((x1 / max(1.0, float(width))) * mw))))
+                        by1 = max(0, min(mh - 1, int(round((y1 / max(1.0, float(height))) * mh))))
+                        bx2 = max(bx1 + 1, min(mw, int(round((x2 / max(1.0, float(width))) * mw))))
+                        by2 = max(by1 + 1, min(mh, int(round((y2 / max(1.0, float(height))) * mh))))
+                        bin_mask[by1:by2, bx1:bx2] = 1
+
+                    # لا نكتفي برقم ByteTrack: نتحقق أيضاً من مظهر الشخص بين الإطارات.
+                    # هذا يفصل شخصاً جديداً إذا ورث ByteTrack رقم الشخص السابق رغم اختلاف مظهره.
+                    if is_untracked:
+                        track_key = (scene_epoch, raw_tid)
+                    else:
+                        identity_base = (scene_epoch, raw_tid)
+                        identity = track_identity_state.get(identity_base)
+                        current_mask_full = cv2.resize(
+                            bin_mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST
+                        )
+                        current_app = _person_appearance_hist(
+                            frame, xyxy_list[idx], current_mask_full
+                        )
+                        if identity is None:
+                            identity = {
+                                "last_frame": ret_num,
+                                "generation": 0,
+                                "appearance": current_app,
+                            }
+                            track_identity_state[identity_base] = identity
+                        else:
+                            gap = ret_num - identity["last_frame"]
+                            app_dist = _appearance_distance(identity.get("appearance"), current_app)
+                            split_threshold = float(os.getenv("TRACK_APPEARANCE_SPLIT_THRESHOLD", "0.58"))
+                            split_reasons = []
+                            if gap > TRACK_ID_REUSE_GAP_FRAMES:
+                                split_reasons.append(f"gap={gap}")
+                            if current_app is not None and identity.get("appearance") is not None and app_dist >= split_threshold:
+                                split_reasons.append(f"appearance={app_dist:.3f}")
+                            if split_reasons:
+                                identity["generation"] += 1
+                                print(
+                                    f"[track_identity_split] base={identity_base} "
+                                    f"old_generation={identity['generation'] - 1} "
+                                    f"new_generation={identity['generation']} "
+                                    f"reasons={','.join(split_reasons)} "
+                                    f"threshold={split_threshold:.2f}",
+                                    flush=True,
+                                )
+                            elif current_app is not None and identity.get("appearance") is not None:
+                                # تحديث تدريجي خفيف لتجنب التأثر بإطار منفرد أو تغير إضاءة بسيط.
+                                cv2.addWeighted(
+                                    identity["appearance"], 0.85,
+                                    current_app, 0.15, 0.0,
+                                    dst=identity["appearance"],
+                                )
+                            identity["last_frame"] = ret_num
+                            if current_app is not None and (split_reasons or identity.get("appearance") is None):
+                                identity["appearance"] = current_app
+                        track_key = (scene_epoch, raw_tid, identity["generation"])
 
                     full_m = None
                     sample = None
@@ -835,9 +1012,10 @@ async def Process_Video_Pro_Segmentation(
                                     del pool[max_pool_per_track:]
                                 last_sample_frame[track_key] = ret_num
 
-                frame_records[ret_num] = records_this_frame
-                if len(raw_frames_cache) < 2500:
-                    raw_frames_cache[ret_num] = frame.copy()
+                if records_this_frame:
+                    frame_records[ret_num] = records_this_frame
+                    if len(raw_frames_cache) < 2500:
+                        raw_frames_cache[ret_num] = frame.copy()
 
         # =====================================================================
         # المرحلة 2/3: الفحص وأخذ تأكيد المستخدم لكل Object + إدارة full_blur
@@ -848,6 +1026,9 @@ async def Process_Video_Pro_Segmentation(
         max_gap_frames = max(2, int(round(fps * 1.0)))
 
         candidates = []
+        frame_records_all_keys = {
+            r[0] for recs in frame_records.values() for r in recs
+        }
 
         if use_gender_filter:
             await safe_edit_text(
@@ -884,6 +1065,15 @@ async def Process_Video_Pro_Segmentation(
             collected_samples.clear()
 
         elif ask_for_all_objects:
+            _ensure_all_tracked_in_preview(
+                frame_records=frame_records,
+                raw_frames_cache=raw_frames_cache,
+                first_seen_preview=first_seen_preview,
+                width=width,
+                height=height,
+                fps=fps,
+            )
+
             await safe_edit_text(
                 replied,
                 f"🧠 المرحلة 2/3 (عرض {len(first_seen_preview)} عنصر لتأكيد البلور واحداً تلو الآخر)...",
@@ -908,9 +1098,25 @@ async def Process_Video_Pro_Segmentation(
         else:
             t0_gender = time.perf_counter()
 
+        fallback_samples_by_key = {c["track_key"]: c["sample"] for c in candidates}
+
         # الفرز التفاعلي مع بلور كامل للشاشة على كامل مدى ظهور العنصر المحدد [cur_start..cur_end]
+        print(
+            f"[stage2] candidates={len(candidates)} | tracked_keys_in_records={len(frame_records_all_keys)} "
+            f"| missing_from_candidates={sorted(map(str, frame_records_all_keys - {c['track_key'] for c in candidates}))}",
+            flush=True,
+        )
         idx_cursor = 0
         total_shown = 0
+        asked_decisions = {}  # track_key -> (رقم العرض, القرار)
+        asked_frames = set()  # {(track_key, frame_num)} ما سُئل عنه فعلاً في فريم محدد
+        asked_masks = {}      # track_key -> [أقنعة العنصر كما عُرض بالأصفر]
+        full_blur_by_key = {}  # track_key -> فريمات بلور كامل اختيرت لهذا العنصر (آخر قرار هو المعتمد)
+
+        def _rebuild_full_blur():
+            full_blur_frames.clear()
+            for _fs in full_blur_by_key.values():
+                full_blur_frames.update(_fs)
         while idx_cursor < len(candidates):
             total_shown += 1
             remaining_count = len(candidates) - idx_cursor
@@ -924,12 +1130,13 @@ async def Process_Video_Pro_Segmentation(
             end_sec_str = fmt_clock(cur_end / fps)
             disp_id = cur_key[1] if isinstance(cur_key, tuple) else cur_key
 
-            # التحقق من وجود عناصر أخرى مرصودة في القائمة ضمن نفس الفريم لتظليلها بالأخضر
             sample_f_num = cur_sample.get("frame_num")
-            known_candidate_keys = {c["track_key"] for c in candidates}
-            other_masks = _collect_other_tracked_masks_for_frame(
+            known_candidate_keys = ({c["track_key"] for c in candidates} | approved_tids | frame_records_all_keys)
+            other_entries = _collect_other_tracked_entries_for_frame(
                 frame_records, sample_f_num, cur_key, known_candidate_keys
             )
+            other_masks = [m for _k, m in other_entries]
+            green_keys_this_preview = [k for k, _m in other_entries]
 
             base_frame = raw_frames_cache.get(sample_f_num)
             if base_frame is not None and cur_sample.get("mask_2d") is not None:
@@ -941,10 +1148,111 @@ async def Process_Video_Pro_Segmentation(
             else:
                 preview_to_send = cur_sample.get("preview")
 
+            # التقاط أي قناع أخضر ظاهر في المعاينة وضمان إضافته كمرشح مستقل إذا لم يكن موجوداً
+            existing_all_keys = {c["track_key"] for c in candidates} | approved_tids
+            for g_idx, (g_key, g_mask) in enumerate(other_entries):
+                # العناصر الخضراء الحقيقية تُعالج لاحقاً (ترقية/زر الفرز)، فلا ننشئ نسخة مكررة لها
+                if g_key in existing_all_keys or g_key in frame_records_all_keys:
+                    continue
+                g_full_m = cv2.resize(
+                    g_mask.astype(np.float32),
+                    (width, height),
+                    interpolation=cv2.INTER_NEAREST
+                )
+                g_prev = (
+                    build_object_frame_preview(base_frame, g_full_m)
+                    if base_frame is not None
+                    else np.zeros((max(PREVIEW_MIN_SIDE, height), max(PREVIEW_MIN_SIDE, width), 3), dtype=np.uint8)
+                )
+                fallback_key = ("green_obj", sample_f_num, g_idx)
+                if fallback_key not in existing_all_keys:
+                    ys_g, xs_g = np.where(g_full_m > 0.15)
+                    if len(xs_g) > 0 and len(ys_g) > 0:
+                        gcx = float(xs_g.mean()) / max(1.0, float(width))
+                        gcy = float(ys_g.mean()) / max(1.0, float(height))
+                        matched_frames = [sample_f_num]
+                        for f_k in range(sample_f_num + 1, min(ret_num + 1, sample_f_num + int(round(fps * 8)))):
+                            if f_k in scene_cut_frames:
+                                break
+                            for _tid, _untr, f_mask in frame_records.get(f_k, []):
+                                f_m_full = cv2.resize(
+                                    f_mask.astype(np.float32),
+                                    (width, height),
+                                    interpolation=cv2.INTER_NEAREST
+                                )
+                                fys, fxs = np.where(f_m_full > 0.15)
+                                if len(fxs) > 0 and len(fys) > 0:
+                                    fcx = float(fxs.mean()) / max(1.0, float(width))
+                                    fcy = float(fys.mean()) / max(1.0, float(height))
+                                    if ((fcx - gcx) ** 2 + (fcy - gcy) ** 2) ** 0.5 <= 0.22:
+                                        matched_frames.append(f_k)
+                                        gcx, gcy = fcx, fcy
+                                        frame_records[f_k].append((fallback_key, True, f_mask))
+                                        break
+                        if sample_f_num in frame_records:
+                            frame_records[sample_f_num].append((fallback_key, True, g_mask))
+                        s_f, e_f = matched_frames[0], matched_frames[-1]
+                    else:
+                        if sample_f_num in frame_records:
+                            frame_records[sample_f_num].append((fallback_key, True, g_mask))
+                        s_f, e_f = sample_f_num, sample_f_num
+
+                    candidates.append({
+                        "track_key": fallback_key,
+                        "sample": {
+                            "body": None,
+                            "preview": g_prev,
+                            "quality_score": float(np.sum(g_full_m > 0.15)),
+                            "center": (0.5, 0.5),
+                            "frame_num": sample_f_num,
+                            "sec": round(sample_f_num / fps, 2),
+                            "is_untracked": True,
+                            "mask_2d": g_full_m,
+                        },
+                        "conf": None,
+                        "start_frame": s_f,
+                        "end_frame": e_f,
+                    })
+                    existing_all_keys.add(fallback_key)
+                    green_keys_this_preview.append(fallback_key)
+
+            pending_green = []
+            status_bits = []
+            _gm_lookup = {k: m for k, m in other_entries}
+            for g_key in green_keys_this_preview:
+                _same_frame_was_asked = (g_key, sample_f_num) in asked_frames
+                _best_previous_iou = max(
+                    (
+                        _mask_iou_small(_gm_lookup.get(g_key), pm)
+                        for pm in asked_masks.get(g_key, [])
+                        if _gm_lookup.get(g_key) is not None and pm is not None
+                    ),
+                    default=0.0,
+                )
+                _seen_same = _same_frame_was_asked or (_best_previous_iou >= 0.30)
+                print(
+                    f"[GREEN_CHECK] key={g_key} frame={sample_f_num} "
+                    f"same_frame={_same_frame_was_asked} "
+                    f"best_iou={_best_previous_iou:.3f} "
+                    f"previous_decision={asked_decisions.get(g_key)} "
+                    f"seen={_seen_same}",
+                    flush=True,
+                )
+                if _seen_same:
+                    g_n, g_dec = asked_decisions.get(g_key, ("?", ""))
+                    g_label = {"yes": "✅ نعم", "no": "❌ لا", "full_blur": "🌫️ بلور كامل"}.get(g_dec, str(g_dec))
+                    status_bits.append(f"   ↳ الأخضر سبق عرضه بالأصفر (#{g_n}) وقرارك: {g_label}")
+                else:
+                    pending_green.append(g_key)
+                    status_bits.append("   ↳ الأخضر سيظهر لك بعد هذا مباشرة كعنصر أصفر في نفس الفريم لتفرزه.")
             other_note = (
                 f"\n🟢 ملاحظة: توجد عناصر أخرى مرصودة في نفس الفريم مظللة بـ **الأخضر** مع حواف حمراء."
+                + ("\n" + "\n".join(status_bits) if status_bits else "")
                 if other_masks else ""
             )
+            if cur_key in asked_decisions and asked_decisions[cur_key][1] in ("yes", "no", "full_blur"):
+                _pl = {"yes": "✅ نعم (بلور موضعي)", "no": "❌ لا", "full_blur": "🌫️ بلور كامل"}[asked_decisions[cur_key][1]]
+                other_note = f"\n↩️ سبق أن اخترت لهذا العنصر: {_pl} — اختيارك الآن يستبدله." + other_note
 
             if use_gender_filter:
                 question = (
@@ -963,6 +1271,8 @@ async def Process_Video_Pro_Segmentation(
                     f"اختر الإجراء المناسب لهذا العنصر:"
                 )
 
+            green_mask_by_key = {k: m for k, m in other_entries}
+
             decision = await ask_user_object_approval(
                 client=client,
                 chat_id=chat_id,
@@ -972,55 +1282,138 @@ async def Process_Video_Pro_Segmentation(
                 question_text=question,
             )
 
+            asked_decisions[cur_key] = (total_shown, decision)
+            print(
+                f"[USER_DECISION] shown_number={total_shown} "
+                f"track_key={cur_key} frame={sample_f_num} decision={decision}",
+                flush=True,
+            )
+            asked_frames.add((cur_key, sample_f_num))
+            if cur_sample.get("mask_2d") is not None:
+                asked_masks.setdefault(cur_key, []).append(cur_sample["mask_2d"])
+
             if decision == "yes":
                 approved_tids.add(cur_key)
+                full_blur_by_key.pop(cur_key, None)
+                _rebuild_full_blur()
                 idx_cursor += 1
 
             elif decision == "full_blur":
-                # تغطية كامل مدى ظهور العنصر المحدد من cur_start إلى cur_end بدون تقطّع
-                active_start = cur_start
-                active_end = cur_end
-                full_blur_frames.update(range(active_start, active_end + 1))
+                # بلور كامل للشاشة في الفريمات التي يظهر فيها هذا العنصر نفسه فقط (مع هامش أمان صغير)،
+                # وبلا مدّ للنطاق على فترات غيابه، ولا مساس بالعناصر التي اخترت لها "نعم" (موضعي) خارج زمنه.
+                present = sorted(
+                    f for f in range(cur_start, cur_end + 1)
+                    if any(r[0] == cur_key for r in frame_records.get(f, []))
+                )
+                if not present:
+                    present = [sample_f_num if sample_f_num is not None else cur_start]
+                covered = set()
+                for f in present:
+                    lo = max(cur_start, f - safety_margin_frames)
+                    hi = min(cur_end, f + safety_margin_frames)
+                    covered.update(range(lo, hi + 1))
+                full_blur_by_key[cur_key] = covered
+                approved_tids.discard(cur_key)
+                _rebuild_full_blur()
 
-                # مراجعة الـ Objects الأخرى التي قد تزامنه في نفس المدة
+                _cv = sorted(covered)
+                _runs, _a0, _b0 = [], _cv[0], _cv[0]
+                for _f in _cv[1:]:
+                    if _f == _b0 + 1:
+                        _b0 = _f
+                    else:
+                        _runs.append((_a0, _b0)); _a0 = _b0 = _f
+                _runs.append((_a0, _b0))
+                _inside = sorted(
+                    str(k) for k in approved_tids
+                    if any(f in covered and any(r[0] == k for r in recs) for f, recs in frame_records.items())
+                )
+                print(
+                    f"[full_blur] key={cur_key} | present_frames={len(present)} | "
+                    f"intervals={' | '.join(f'{fmt_clock(x / fps)}-{fmt_clock(y / fps)}' for x, y in _runs)} | "
+                    f"approved_overlapping={_inside}",
+                    flush=True,
+                )
+
+                # عنصر لم يُفرز بعد يُعفى من السؤال فقط إذا كانت كل فريمات ظهوره مغطاة بالبلور الكامل
                 new_remaining = []
                 for other in candidates[idx_cursor + 1:]:
                     o_key = other["track_key"]
-                    o_start = other["start_frame"]
-                    o_end = other["end_frame"]
-
-                    overlaps = (o_start <= active_end) and (o_end >= active_start)
-                    if not overlaps:
-                        new_remaining.append(other)
-                        continue
-
-                    if o_end <= active_end:
+                    o_frames = [
+                        f for f, recs in frame_records.items()
+                        if any(r[0] == o_key for r in recs)
+                    ]
+                    fully_covered = bool(o_frames) and all(f in full_blur_frames for f in o_frames)
+                    if fully_covered and o_key not in green_keys_this_preview:
                         approved_tids.discard(o_key)
-                        for f_num, recs in frame_records.items():
-                            if active_start <= f_num <= active_end:
-                                frame_records[f_num] = [r for r in recs if r[0] != o_key]
+                        asked_decisions[o_key] = (None, "covered_by_full_blur")
                     else:
-                        new_start = max(o_start, (active_end + 1) - safety_margin_frames)
-                        new_start = min(new_start, o_end)
-                        other["start_frame"] = new_start
-
-                        for f_num in list(frame_records.keys()):
-                            if active_start <= f_num < new_start:
-                                frame_records[f_num] = [
-                                    r for r in frame_records[f_num] if r[0] != o_key
-                                ]
-
-                        if other["sample"].get("frame_num", 0) < new_start:
-                            other["sample"]["frame_num"] = new_start
-                            other["sample"]["sec"] = round(new_start / fps, 2)
-
                         new_remaining.append(other)
 
                 candidates[idx_cursor + 1:] = new_remaining
                 idx_cursor += 1
 
             else:
+                approved_tids.discard(cur_key)
+                full_blur_by_key.pop(cur_key, None)
+                _rebuild_full_blur()
                 idx_cursor += 1
+
+            # ضمان أن كل عنصر أخضر لم يُسأل عنه يصبح هو العنصر الأصفر التالي مباشرة،
+            # وإن لم يكن موجوداً في قائمة المرشحين يُبنى من قناعه الظاهر في المعاينة.
+            promoted = []
+            for g_key in pending_green:
+                g_mask = green_mask_by_key.get(g_key)
+                if g_mask is None or sample_f_num is None:
+                    continue
+                # إن لم يُسأل عن هذا المفتاح من قبل نحذف دوره الأصلي لأننا سنسأل عنه الآن بدلاً منه
+                if g_key not in asked_decisions:
+                    for j in range(idx_cursor, len(candidates)):
+                        if candidates[j]["track_key"] == g_key:
+                            candidates.pop(j)
+                            break
+                g_full_m = cv2.resize(
+                    g_mask.astype(np.float32), (width, height),
+                    interpolation=cv2.INTER_NEAREST
+                )
+                gs_f, ge_f = compute_occurrence_segment(
+                    frame_records, g_key, sample_f_num, max_gap_frames, scene_cut_frames
+                )
+                promoted.append({
+                    "track_key": g_key,
+                    "sample": {
+                        "body": None,
+                        "preview": None,
+                        "quality_score": float(np.sum(g_full_m > 0.15)),
+                        "center": (0.5, 0.5),
+                        "frame_num": sample_f_num,
+                        "sec": round(sample_f_num / fps, 2),
+                        "is_untracked": False,
+                        "mask_2d": g_full_m,
+                    },
+                    "conf": None,
+                    "start_frame": gs_f,
+                    "end_frame": ge_f,
+                })
+            if promoted:
+                candidates[idx_cursor:idx_cursor] = promoted
+
+            existing_keys_after = {c["track_key"] for c in candidates} | approved_tids
+            for g_key in green_keys_this_preview:
+                if g_key not in existing_keys_after and g_key in frame_records_all_keys:
+                    g_sample = fallback_samples_by_key.get(g_key)
+                    if g_sample is not None:
+                        gs_f, ge_f = compute_occurrence_segment(
+                            frame_records, g_key, g_sample["frame_num"], max_gap_frames, scene_cut_frames
+                        )
+                        candidates.append({
+                            "track_key": g_key,
+                            "sample": g_sample,
+                            "conf": None,
+                            "start_frame": gs_f,
+                            "end_frame": ge_f,
+                        })
+                        existing_keys_after.add(g_key)
 
         raw_frames_cache.clear()
         t_stage2_gender = time.perf_counter() - t0_gender
@@ -1028,6 +1421,19 @@ async def Process_Video_Pro_Segmentation(
         # =====================================================================
         # المرحلة 3/3: تطبيق البلور الكامل في مدة الـ Object فقط أو البلور الموضعي
         # =====================================================================
+        if full_blur_frames:
+            _fb = sorted(full_blur_frames)
+            _runs, _a, _b = [], _fb[0], _fb[0]
+            for _f in _fb[1:]:
+                if _f == _b + 1:
+                    _b = _f
+                else:
+                    _runs.append((_a, _b)); _a = _b = _f
+            _runs.append((_a, _b))
+            print("[stage3] full-blur intervals: " + " | ".join(
+                f"{fmt_clock(a / fps)}-{fmt_clock(b / fps)}" for a, b in _runs), flush=True)
+        else:
+            print("[stage3] no full-blur intervals", flush=True)
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
         out = cv2.VideoWriter(raw_out_path, fourcc, fps, (width, height))
