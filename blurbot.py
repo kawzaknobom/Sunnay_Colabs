@@ -258,15 +258,54 @@ def refine_person_mask(combined_mask: np.ndarray) -> np.ndarray:
     soft = cv2.GaussianBlur(dilated, (15, 15), 0).astype(np.float32) / 255.0
     return np.clip(soft, 0.0, 1.0)
 
+def _prepare_filled_mask(mask_2d, fh: int, fw: int):
+    """تحويل قناع ثنائي الأبعاد إلى قناع متوسع بحجم (fh, fw) أو إرجاع None إذا كان فارغاً."""
+    if mask_2d is None or getattr(mask_2d, "size", 0) == 0:
+        return None
+    m2d = np.asarray(mask_2d)
+    if m2d.ndim > 2:
+        m2d = m2d[..., 0]
+    if m2d.shape[:2] != (fh, fw):
+        m2d = cv2.resize(m2d.astype(np.float32), (fw, fh), interpolation=cv2.INTER_NEAREST)
+    obj_mask = (m2d > 0.15).astype(np.uint8) * 255
+    if not np.any(obj_mask > 0):
+        return None
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    return cv2.dilate(obj_mask, dilate_k, iterations=1)
+
+def _overlay_colored_region(
+    canvas: np.ndarray,
+    filled_mask: np.ndarray,
+    bgr_color: tuple,
+    alpha: float,
+    border_thickness: int,
+):
+    """تظليل منطقة القناع بلون شفاف وتحديد حوافها باللون الأحمر."""
+    if filled_mask is None or not np.any(filled_mask > 0):
+        return
+    color_layer = np.full_like(canvas, bgr_color, dtype=np.uint8)
+    mask_bool = filled_mask > 0
+    clamped_alpha = float(np.clip(alpha, 0.05, 0.85))
+    blended = cv2.addWeighted(canvas, 1.0 - clamped_alpha, color_layer, clamped_alpha, 0.0)
+    canvas[mask_bool] = blended[mask_bool]
+
+    contours, _ = cv2.findContours(filled_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        thick = max(2, int(border_thickness))
+        cv2.drawContours(canvas, contours, -1, (0, 0, 255), thickness=thick)
+
 def build_object_frame_preview(
     frame: np.ndarray,
     mask_2d: np.ndarray,
+    other_masks: list = None,
     yellow_alpha: float = 0.35,
+    green_alpha: float = 0.32,
     border_thickness: int = 3,
 ) -> np.ndarray:
     """
-    إرجاع صورة الفريم كاملة مع تظليل الـ Object باللون الأصفر الشفاف
-    وتحديد حوافه باللون الأحمر الواضح.
+    إرجاع صورة الفريم كاملة مع:
+    - تظليل الـ Object الحالي باللون الأصفر الشفاف وحواف حمراء.
+    - تظليل أي Objects أخرى مرصودة في نفس الفريم باللون الأخضر الشفاف وحواف حمراء.
     """
     if frame is None or getattr(frame, "size", 0) == 0:
         return np.zeros((PREVIEW_MIN_SIDE, PREVIEW_MIN_SIDE, 3), dtype=np.uint8)
@@ -277,33 +316,23 @@ def build_object_frame_preview(
     elif out.ndim == 3 and out.shape[2] == 4:
         out = out[:, :, :3]
 
-    if mask_2d is None or getattr(mask_2d, "size", 0) == 0:
-        return out
-
     fh, fw = out.shape[:2]
-    m2d = np.asarray(mask_2d)
-    if m2d.ndim > 2:
-        m2d = m2d[..., 0]
-    if m2d.shape[:2] != (fh, fw):
-        m2d = cv2.resize(m2d.astype(np.float32), (fw, fh), interpolation=cv2.INTER_NEAREST)
 
-    obj_mask = (m2d > 0.15).astype(np.uint8) * 255
-    if not np.any(obj_mask > 0):
-        return out
+    # أولاً: تظليل العناصر الأخرى في نفس الفريم باللون الأخضر مع حواف حمراء
+    if other_masks:
+        for om in other_masks:
+            o_filled = _prepare_filled_mask(om, fh, fw)
+            _overlay_colored_region(
+                out, o_filled, bgr_color=(0, 220, 0),
+                alpha=green_alpha, border_thickness=border_thickness
+            )
 
-    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    filled_mask = cv2.dilate(obj_mask, dilate_k, iterations=1)
-
-    yellow_layer = np.full_like(out, (0, 255, 255), dtype=np.uint8)
-    mask_bool = filled_mask > 0
-    alpha = float(np.clip(yellow_alpha, 0.05, 0.85))
-    blended = cv2.addWeighted(out, 1.0 - alpha, yellow_layer, alpha, 0.0)
-    out[mask_bool] = blended[mask_bool]
-
-    contours, _ = cv2.findContours(filled_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if contours:
-        thick = max(2, int(border_thickness))
-        cv2.drawContours(out, contours, -1, (0, 0, 255), thickness=thick)
+    # ثانياً: تظليل العنصر الحالي باللون الأصفر مع حواف حمراء ليكون الأوضح
+    cur_filled = _prepare_filled_mask(mask_2d, fh, fw)
+    _overlay_colored_region(
+        out, cur_filled, bgr_color=(0, 255, 255),
+        alpha=yellow_alpha, border_thickness=border_thickness
+    )
 
     return out
 
@@ -603,6 +632,20 @@ def compute_occurrence_segment(
     )
     return nearest_s, nearest_e
 
+def _collect_other_tracked_masks_for_frame(
+    frame_records: dict,
+    frame_num: int,
+    current_key,
+    known_keys: set,
+):
+    """جمع أقنعة العناصر الأخرى المرصودة في القائمة ضمن نفس الفريم لاستثنائها/تظليلها بالأخضر."""
+    recs = frame_records.get(frame_num, [])
+    other_masks = []
+    for tid, _is_untracked, bin_mask in recs:
+        if tid != current_key and tid in known_keys and bin_mask is not None:
+            other_masks.append(bin_mask)
+    return other_masks
+
 async def Process_Video_Pro_Segmentation(
     client: Client,
     chat_id: int,
@@ -658,6 +701,7 @@ async def Process_Video_Pro_Segmentation(
         # المرحلة 1/3: استخراج جميع الـ Objects وتتبّعها وحفظ الأقنعة + القصاصات
         # =====================================================================
         frame_records = {}
+        raw_frames_cache = {}        # frame_num -> raw frame for rich multi-object preview
         collected_samples = {}       # track_key -> list of sample dicts
         first_seen_preview = {}      # track_key -> best preview dict for "all" mode
         last_sample_frame = {}       # track_key -> last frame index sampled
@@ -774,6 +818,7 @@ async def Process_Video_Pro_Segmentation(
                         sample["frame_num"] = ret_num
                         sample["sec"] = round(ret_num / fps, 2)
                         sample["is_untracked"] = is_untracked
+                        sample["mask_2d"] = full_m
 
                         if ask_for_all_objects:
                             prev_best = first_seen_preview.get(track_key)
@@ -791,6 +836,8 @@ async def Process_Video_Pro_Segmentation(
                                 last_sample_frame[track_key] = ret_num
 
                 frame_records[ret_num] = records_this_frame
+                if len(raw_frames_cache) < 2500:
+                    raw_frames_cache[ret_num] = frame.copy()
 
         # =====================================================================
         # المرحلة 2/3: الفحص وأخذ تأكيد المستخدم لكل Object + إدارة full_blur
@@ -877,18 +924,42 @@ async def Process_Video_Pro_Segmentation(
             end_sec_str = fmt_clock(cur_end / fps)
             disp_id = cur_key[1] if isinstance(cur_key, tuple) else cur_key
 
+            # التحقق من وجود عناصر أخرى مرصودة في القائمة ضمن نفس الفريم لتظليلها بالأخضر
+            sample_f_num = cur_sample.get("frame_num")
+            known_candidate_keys = {c["track_key"] for c in candidates}
+            other_masks = _collect_other_tracked_masks_for_frame(
+                frame_records, sample_f_num, cur_key, known_candidate_keys
+            )
+
+            base_frame = raw_frames_cache.get(sample_f_num)
+            if base_frame is not None and cur_sample.get("mask_2d") is not None:
+                preview_to_send = build_object_frame_preview(
+                    base_frame,
+                    cur_sample["mask_2d"],
+                    other_masks=other_masks,
+                )
+            else:
+                preview_to_send = cur_sample.get("preview")
+
+            other_note = (
+                f"\n🟢 ملاحظة: توجد عناصر أخرى مرصودة في نفس الفريم مظللة بـ **الأخضر** مع حواف حمراء."
+                if other_masks else ""
+            )
+
             if use_gender_filter:
                 question = (
                     f"📊 العنصر: `( #{total_shown} | متبقي: {remaining_count} )`\n"
+                    f"🟡 **العنصر الحالي هو المظلل بالأصفر** (مع حواف حمراء).\n"
                     f"🔎 ظهر عنصر بنتيجة **{gender_filter}** (ثقة `{cur_cand['conf']:.2f}` عند `{cur_sample['sec']}s`).\n"
-                    f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`\n"
+                    f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`{other_note}\n"
                     f"اختر الإجراء المناسب لهذا العنصر:"
                 )
             else:
                 question = (
                     f"📊 العنصر: `( #{total_shown} | متبقي: {remaining_count} )`\n"
+                    f"🟡 **العنصر الحالي هو المظلل بالأصفر** (مع حواف حمراء).\n"
                     f"🎯 عنصر مكتشف (`ID: {disp_id}`) عند الثانية `{cur_sample['sec']}s`.\n"
-                    f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`\n"
+                    f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`{other_note}\n"
                     f"اختر الإجراء المناسب لهذا العنصر:"
                 )
 
@@ -897,7 +968,7 @@ async def Process_Video_Pro_Segmentation(
                 chat_id=chat_id,
                 user_id=user_id,
                 work_dir=work_dir,
-                preview_img=cur_sample.get("preview"),
+                preview_img=preview_to_send,
                 question_text=question,
             )
 
@@ -951,6 +1022,7 @@ async def Process_Video_Pro_Segmentation(
             else:
                 idx_cursor += 1
 
+        raw_frames_cache.clear()
         t_stage2_gender = time.perf_counter() - t0_gender
 
         # =====================================================================
