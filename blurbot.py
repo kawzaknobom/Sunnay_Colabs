@@ -46,6 +46,7 @@ MAX_SAMPLES_PER_TRACK = int(os.getenv('MAX_SAMPLES_PER_TRACK', '12'))
 PROGRESS_EDIT_MIN_SEC = float(os.getenv('PROGRESS_EDIT_MIN_SEC', '4.0'))
 PREVIEW_MIN_SIDE = int(os.getenv('PREVIEW_MIN_SIDE', '360'))
 FULL_BLUR_SAFETY_SEC = float(os.getenv('FULL_BLUR_SAFETY_SEC', '0.25'))
+SCENE_CUT_THRESHOLD = float(os.getenv('SCENE_CUT_THRESHOLD', '0.55'))
 
 mivolo_predictor = None
 mivolo_init_error = None
@@ -88,6 +89,40 @@ Audio_Forms = (".mp3", ".ogg", ".m4a", ".aac", ".flac", ".wav", ".wma", ".opus",
 Settings_Dict = {}
 PENDING_APPROVALS = {}  # req_id -> {"user_id": int, "future": asyncio.Future}
 Base_Dl_Dir = './ProSeg_Work'
+
+def _compute_hsv_hist(frame: np.ndarray) -> np.ndarray:
+    """حساب هيستوجرام لوني مصغر وسريع لمقارنة تغير الكادر."""
+    small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
+    cv2.normalize(hist, hist, alpha=0.0, beta=1.0, norm_type=cv2.NORM_MINMAX)
+    return hist
+
+def is_scene_cut(prev_hist: np.ndarray, curr_frame: np.ndarray, threshold: float = SCENE_CUT_THRESHOLD):
+    """إرجاع (True, curr_hist) إذا حصل انتقال مفاجئ في الكادر مقارنة بالفريم السابق."""
+    curr_hist = _compute_hsv_hist(curr_frame)
+    if prev_hist is None:
+        return False, curr_hist
+    score = cv2.compareHist(prev_hist, curr_hist, cv2.HISTCMP_CORREL)
+    return (score < threshold), curr_hist
+
+def reset_yolo_tracker(yolo_model: YOLO):
+    """إعادة تهيئة حالة متتبع ByteTrack عند تغير المشهد/الكادر لمنع دمج أشخاص مختلفين."""
+    try:
+        predictor = getattr(yolo_model, "predictor", None)
+        trackers = getattr(predictor, "trackers", None)
+        if trackers:
+            for trk in trackers:
+                if hasattr(trk, "reset"):
+                    trk.reset()
+                elif hasattr(trk, "tracked_stracks"):
+                    trk.tracked_stracks = []
+                    trk.lost_stracks = []
+                    trk.removed_stracks = []
+                    if hasattr(trk, "frame_id"):
+                        trk.frame_id = 0
+    except Exception:
+        pass
 
 async def safe_edit_text(replied, text: str, last_edit_ref: list, force: bool = False):
     """تحديث رسالة التقدم بحد أدنى زمني ومعالجة FloodWait لتجنب حظر أو تأخير تيليجرام."""
@@ -531,10 +566,11 @@ def compute_occurrence_segment(
     track_key,
     anchor_frame: int,
     max_gap_frames: int,
+    scene_cut_frames: set = None,
 ):
     """
     حساب المقطع الزمني المتصل الفعلي لظهور العنصر حول إطار العينة (anchor_frame)
-    مع السماح بفجوات قصيرة (max_gap_frames) لتجنب امتداد track_key لظهور سابق/لاحق منفصل.
+    مع فصل المقاطع عند وجود فجوة زمنية أو تغير مفاجئ في الكادر (scene cut).
     """
     present_frames = sorted(
         f_num for f_num, recs in frame_records.items()
@@ -543,12 +579,13 @@ def compute_occurrence_segment(
     if not present_frames:
         return anchor_frame, anchor_frame
 
-    # تجميع الفريمات إلى مقاطع متصلة (يفصل بينها فجوة أكبر من max_gap_frames)
+    cut_set = scene_cut_frames or set()
     segments = []
     seg_start = present_frames[0]
     seg_end = present_frames[0]
     for f_num in present_frames[1:]:
-        if (f_num - seg_end) <= max_gap_frames:
+        crossed_cut = any(cf > seg_end and cf <= f_num for cf in cut_set)
+        if (f_num - seg_end) <= max_gap_frames and not crossed_cut:
             seg_end = f_num
         else:
             segments.append((seg_start, seg_end))
@@ -556,7 +593,6 @@ def compute_occurrence_segment(
             seg_end = f_num
     segments.append((seg_start, seg_end))
 
-    # اختيار المقطع الذي يحتوي على anchor_frame أو الأقرب إليه
     for s_f, e_f in segments:
         if s_f <= anchor_frame <= e_f:
             return s_f, e_f
@@ -631,6 +667,10 @@ async def Process_Video_Pro_Segmentation(
         max_pool_per_track = max(MAX_SAMPLES_PER_TRACK * 3, 24)
         last_edit_ref = [0.0]
 
+        prev_hist = None
+        scene_cut_frames = set()
+        scene_epoch = 0
+
         t_stage1_track = 0.0
         t_stage2_gender = 0.0
         t_stage3_blur = 0.0
@@ -644,6 +684,13 @@ async def Process_Video_Pro_Segmentation(
             if not ret:
                 break
             ret_num += 1
+
+            cut_now, prev_hist = is_scene_cut(prev_hist, frame)
+            if cut_now:
+                scene_cut_frames.add(ret_num)
+                scene_epoch += 1
+                reset_yolo_tracker(model)
+                untracked_buckets.clear()
 
             ispermit = True
             if not isfull:
@@ -664,7 +711,7 @@ async def Process_Video_Pro_Segmentation(
             t0_track = time.perf_counter()
             results = model.track(
                 frame,
-                persist=True,
+                persist=not cut_now,
                 classes=[0],
                 conf=0.25,
                 iou=0.45,
@@ -685,7 +732,8 @@ async def Process_Video_Pro_Segmentation(
                     raw_tid = raw_ids[idx] if idx < len(raw_ids) else -1
                     bin_mask = (m > 0.30).astype(np.uint8)
                     is_untracked = raw_tid < 0
-                    track_key = raw_tid
+                    # ربط المعرف بحقبة المشهد الحالية لتجنب دمج أشخاص من مشاهد مختلفة
+                    track_key = (scene_epoch, raw_tid)
 
                     full_m = None
                     sample = None
@@ -707,7 +755,7 @@ async def Process_Video_Pro_Segmentation(
                                 break
                         if matched_bucket is None:
                             matched_bucket = {
-                                "key": next_untracked_id,
+                                "key": (scene_epoch, next_untracked_id),
                                 "cx": cx,
                                 "cy": cy,
                                 "last_frame": ret_num,
@@ -752,7 +800,6 @@ async def Process_Video_Pro_Segmentation(
         safety_margin_frames = max(1, int(round(fps * FULL_BLUR_SAFETY_SEC)))
         max_gap_frames = max(2, int(round(fps * 1.0)))
 
-        track_spans = compute_track_spans(frame_records)
         candidates = []
 
         if use_gender_filter:
@@ -777,7 +824,7 @@ async def Process_Video_Pro_Segmentation(
                         matching_pairs, key=lambda pair: pair[0]["quality_score"]
                     )
                     s_f, e_f = compute_occurrence_segment(
-                        frame_records, orig_tid, best_sample["frame_num"], max_gap_frames
+                        frame_records, orig_tid, best_sample["frame_num"], max_gap_frames, scene_cut_frames
                     )
                     candidates.append({
                         "track_key": orig_tid,
@@ -800,7 +847,7 @@ async def Process_Video_Pro_Segmentation(
 
             for obj_key, sample_obj in first_seen_preview.items():
                 s_f, e_f = compute_occurrence_segment(
-                    frame_records, obj_key, sample_obj["frame_num"], max_gap_frames
+                    frame_records, obj_key, sample_obj["frame_num"], max_gap_frames, scene_cut_frames
                 )
                 candidates.append({
                     "track_key": obj_key,
@@ -828,6 +875,7 @@ async def Process_Video_Pro_Segmentation(
 
             start_sec_str = fmt_clock(cur_start / fps)
             end_sec_str = fmt_clock(cur_end / fps)
+            disp_id = cur_key[1] if isinstance(cur_key, tuple) else cur_key
 
             if use_gender_filter:
                 question = (
@@ -839,7 +887,7 @@ async def Process_Video_Pro_Segmentation(
             else:
                 question = (
                     f"📊 العنصر: `( #{total_shown} | متبقي: {remaining_count} )`\n"
-                    f"🎯 عنصر مكتشف (`ID: {cur_key}`) عند الثانية `{cur_sample['sec']}s`.\n"
+                    f"🎯 عنصر مكتشف (`ID: {disp_id}`) عند الثانية `{cur_sample['sec']}s`.\n"
                     f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`\n"
                     f"اختر الإجراء المناسب لهذا العنصر:"
                 )
@@ -876,13 +924,11 @@ async def Process_Video_Pro_Segmentation(
                         continue
 
                     if o_end <= active_end:
-                        # لا تتخطى مدة الـ Object الأول -> تُستبعد
                         approved_tids.discard(o_key)
                         for f_num, recs in frame_records.items():
                             if active_start <= f_num <= active_end:
                                 frame_records[f_num] = [r for r in recs if r[0] != o_key]
                     else:
-                        # تتخطى مدة الـ Object الأول -> تُبقى وتُعدّل نقطة بدئها إلى قرب نهاية الأول لتفادي أي تسريب
                         new_start = max(o_start, (active_end + 1) - safety_margin_frames)
                         new_start = min(new_start, o_end)
                         other["start_frame"] = new_start
