@@ -1,4 +1,4 @@
-import nest_asyncio, os, sys, asyncio, shutil, time
+import nest_asyncio, os, sys, asyncio, shutil, time, uuid
 from types import SimpleNamespace
 nest_asyncio.apply()
 
@@ -11,7 +11,7 @@ Bot_Token = os.getenv('TOKEN')
 Api_Id = 15952578
 Api_Hash = '3600ce5f8f9b9e18cba0f318fa0e3600'
 from pyrogram import Client, filters, idle
-from pyrogram.types import ReplyKeyboardMarkup, KeyboardButton
+from pyrogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from pyrogram.errors import FloodWait
 import cv2, numpy as np
 import torch
@@ -43,15 +43,15 @@ BODY_ONLY_WEIGHT = float(os.getenv('BODY_ONLY_WEIGHT', '0.65'))          # تخ�
 
 SAMPLE_INTERVAL_SEC = float(os.getenv('SAMPLE_INTERVAL_SEC', '0.35'))
 MAX_SAMPLES_PER_TRACK = int(os.getenv('MAX_SAMPLES_PER_TRACK', '12'))
-MIN_CONFIRM_VOTES = int(os.getenv('MIN_CONFIRM_VOTES', '3'))
 PROGRESS_EDIT_MIN_SEC = float(os.getenv('PROGRESS_EDIT_MIN_SEC', '4.0'))
+PREVIEW_MIN_SIDE = int(os.getenv('PREVIEW_MIN_SIDE', '360'))
+FULL_BLUR_SAFETY_SEC = float(os.getenv('FULL_BLUR_SAFETY_SEC', '0.25'))
 
 mivolo_predictor = None
 mivolo_init_error = None
 
 def _init_mivolo():
     global mivolo_predictor, mivolo_init_error
-    # نقاط تحقق MiVOLO القديمة تحتاج weights_only=False مع PyTorch >= 2.6 (الملفات موثوقة: من المستودع الرسمي)
     prev_flag = os.environ.get('TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD')
     os.environ['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
     try:
@@ -63,8 +63,8 @@ def _init_mivolo():
             detector_weights=MIVOLO_DETECTOR_WEIGHTS,
             checkpoint=MIVOLO_CHECKPOINT,
             device=MIVOLO_DEVICE,
-            with_persons=True,     # استخدام الجسد مع الوجه
-            disable_faces=False,   # الوجه مفعّل (عند غيابه يعتمد على الجسد تلقائياً)
+            with_persons=True,
+            disable_faces=False,
             draw=False,
         )
         mivolo_predictor = Predictor(cfg, verbose=False)
@@ -86,6 +86,7 @@ _init_mivolo()
 Audio_Forms = (".mp3", ".ogg", ".m4a", ".aac", ".flac", ".wav", ".wma", ".opus", ".3gpp")
 
 Settings_Dict = {}
+PENDING_APPROVALS = {}  # req_id -> {"user_id": int, "future": asyncio.Future}
 Base_Dl_Dir = './ProSeg_Work'
 
 async def safe_edit_text(replied, text: str, last_edit_ref: list, force: bool = False):
@@ -169,18 +170,6 @@ async def Mp3_Conv(File):
     await run_cmd(f'ffmpeg -y -i "{File}" -vn -q:a 2 "{Mp3_File}"')
     return Mp3_File
 
-async def Media_Compress(file_path, Rate=None):
-    base_no_ext, _ = os.path.splitext(file_path)
-    if file_path.lower().endswith(Audio_Forms):
-        bitrate = Rate or "192k"
-        Res_File = f"{base_no_ext}_Comp.mp3"
-        Cmd = f'ffmpeg -y -i "{file_path}" -b:a "{bitrate}" "{Res_File}"'
-    else:
-        Res_File = f"{base_no_ext}_Comp.mp4"
-        Cmd = f'ffmpeg -y -i "{file_path}" -c:v libx264 -preset fast -crf 23 -c:a aac -b:a 128k "{Res_File}"'
-    await run_cmd(Cmd)
-    return Res_File
-
 async def Vid_Mk(Vid, Aud):
     base_no_ext, _ = os.path.splitext(Vid)
     Vid_Res = f"{base_no_ext}_Merged.mp4"
@@ -234,10 +223,59 @@ def refine_person_mask(combined_mask: np.ndarray) -> np.ndarray:
     soft = cv2.GaussianBlur(dilated, (15, 15), 0).astype(np.float32) / 255.0
     return np.clip(soft, 0.0, 1.0)
 
-def extract_body_crop(frame: np.ndarray, mask_2d: np.ndarray, pad: int = 10):
+def build_object_frame_preview(
+    frame: np.ndarray,
+    mask_2d: np.ndarray,
+    yellow_alpha: float = 0.35,
+    border_thickness: int = 3,
+) -> np.ndarray:
     """
-    قص الجسم الكامل للشخص اعتماداً على قناع YOLO. تُمرَّر القصاصة لاحقاً إلى MiVOLO
-    (يكتشف الوجه والجسد بنفسه داخلها)، وتُرتَّب العينات حسب جودة المساحة وتنوّع الزمن.
+    إرجاع صورة الفريم كاملة مع تظليل الـ Object باللون الأصفر الشفاف
+    وتحديد حوافه باللون الأحمر الواضح.
+    """
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return np.zeros((PREVIEW_MIN_SIDE, PREVIEW_MIN_SIDE, 3), dtype=np.uint8)
+
+    out = np.ascontiguousarray(frame.copy())
+    if out.ndim == 2:
+        out = cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+    elif out.ndim == 3 and out.shape[2] == 4:
+        out = out[:, :, :3]
+
+    if mask_2d is None or getattr(mask_2d, "size", 0) == 0:
+        return out
+
+    fh, fw = out.shape[:2]
+    m2d = np.asarray(mask_2d)
+    if m2d.ndim > 2:
+        m2d = m2d[..., 0]
+    if m2d.shape[:2] != (fh, fw):
+        m2d = cv2.resize(m2d.astype(np.float32), (fw, fh), interpolation=cv2.INTER_NEAREST)
+
+    obj_mask = (m2d > 0.15).astype(np.uint8) * 255
+    if not np.any(obj_mask > 0):
+        return out
+
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    filled_mask = cv2.dilate(obj_mask, dilate_k, iterations=1)
+
+    yellow_layer = np.full_like(out, (0, 255, 255), dtype=np.uint8)
+    mask_bool = filled_mask > 0
+    alpha = float(np.clip(yellow_alpha, 0.05, 0.85))
+    blended = cv2.addWeighted(out, 1.0 - alpha, yellow_layer, alpha, 0.0)
+    out[mask_bool] = blended[mask_bool]
+
+    contours, _ = cv2.findContours(filled_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        thick = max(2, int(border_thickness))
+        cv2.drawContours(out, contours, -1, (0, 0, 255), thickness=thick)
+
+    return out
+
+def extract_body_crop(frame: np.ndarray, mask_2d: np.ndarray, pad: int = 12):
+    """
+    قص الجسم الكامل للشخص اعتماداً على قناع YOLO للفحص/التصنيف،
+    مع تجهيز صورة معاينة للفريم الكامل مظللة بالأصفر الشفاف وحواف حمراء.
     """
     h, w = mask_2d.shape
     ys, xs = np.where(mask_2d > 0.15)
@@ -255,50 +293,32 @@ def extract_body_crop(frame: np.ndarray, mask_2d: np.ndarray, pad: int = 10):
     cx = 0.5 * (x1 + x2) / max(1.0, float(w))
     cy = 0.5 * (y1 + y2) / max(1.0, float(h))
 
+    body_crop = frame[y1:y2, x1:x2].copy()
+    preview = build_object_frame_preview(frame, mask_2d)
+
     return {
-        "body": frame[y1:y2, x1:x2].copy(),  # نسخة حتى لا يبقى الإطار الكامل محجوزاً في الذاكرة
+        "body": body_crop,
+        "preview": preview,
         "quality_score": float(pw * ph),
         "center": (cx, cy),
     }
 
-def _select_diverse_samples(track_list: list, max_keep: int) -> list:
-    """
-    اختيار عينات تمثّل المسار عبر الزمن وكذلك القصاصات الواضحة (أكبر مساحة)،
-    لتجنب حصر جميع العينات في لحظة واحدة من الفيديو الطويل.
-    """
-    if len(track_list) <= max_keep:
-        return track_list
+def _upscale_preview_if_small(img: np.ndarray, min_side: int = PREVIEW_MIN_SIDE) -> np.ndarray:
+    """تكبير أبعاد الصورة قبل الإرسال إذا كانت صغيرة مع الحفاظ على نسبة العرض إلى الارتفاع."""
+    if img is None or getattr(img, "size", 0) == 0:
+        return np.zeros((min_side, min_side, 3), dtype=np.uint8)
 
-    sorted_by_time = sorted(track_list, key=lambda x: x["frame_num"])
-    id_to_pos = {id(item): idx for idx, item in enumerate(sorted_by_time)}
-    n_slots = max_keep
-    selected = []
-    used_indices = set()
+    h, w = img.shape[:2]
+    if h <= 0 or w <= 0:
+        return np.zeros((min_side, min_side, 3), dtype=np.uint8)
 
-    for slot in range(n_slots):
-        start_idx = (slot * len(sorted_by_time)) // n_slots
-        end_idx = ((slot + 1) * len(sorted_by_time)) // n_slots
-        if end_idx <= start_idx:
-            end_idx = min(len(sorted_by_time), start_idx + 1)
-        bucket = sorted_by_time[start_idx:end_idx]
-        if bucket:
-            best_in_bucket = max(bucket, key=lambda x: x["quality_score"])
-            orig_pos = id_to_pos[id(best_in_bucket)]
-            if orig_pos not in used_indices:
-                selected.append(best_in_bucket)
-                used_indices.add(orig_pos)
-
-    if len(selected) < max_keep:
-        remaining = [
-            (i, item) for i, item in enumerate(sorted_by_time) if i not in used_indices
-        ]
-        remaining.sort(key=lambda pair: pair[1]["quality_score"], reverse=True)
-        for i, item in remaining[: max_keep - len(selected)]:
-            selected.append(item)
-            used_indices.add(i)
-
-    selected.sort(key=lambda x: x["frame_num"])
-    return selected
+    smallest = min(h, w)
+    if smallest < min_side:
+        scale = float(min_side) / float(smallest)
+        new_w = max(min_side, int(round(w * scale)))
+        new_h = max(min_side, int(round(h * scale)))
+        return cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+    return img
 
 def _box_iou(a, b) -> float:
     ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
@@ -311,11 +331,7 @@ def _box_iou(a, b) -> float:
     return inter / (area_a + area_b - inter + 1e-9)
 
 def _predict_crop_mivolo(crop):
-    """
-    تشغيل MiVOLO على قصاصة شخص واحد. يرجع (label, confidence, has_face).
-    - الشخص المستهدف = الجسد الذي تغطي مساحته معظم القصاصة.
-    - has_face = هل وُجد وجه داخل صندوق هذا الجسد (فيُستخدم وجه+جسد معاً).
-    """
+    """تشغيل MiVOLO على قصاصة شخص واحد. يرجع (label, confidence, has_face)."""
     if mivolo_predictor is None or crop is None or getattr(crop, "size", 0) == 0:
         return "unknown", 0.0, False
     try:
@@ -362,19 +378,11 @@ def _predict_crop_mivolo(crop):
     return "unknown", 0.0, False
 
 def classify_samples_mivolo(samples: list):
-    """
-    تقييم محافظ لكل عينة بنموذج MiVOLO (وجه+جسد معاً في نموذج واحد):
-    - عينة فيها وجه: تُقبل بثقة >= FACE_MIN_CONFIDENCE، وتُعدّ "حاسمة" عند >= FACE_HIGH_CONFIDENCE.
-    - عينة جسد فقط: تُقبل بثقة >= BODY_MIN_CONFIDENCE ويُخفَّف وزنها بـ BODY_ONLY_WEIGHT.
-    الناتج بنفس صيغة النظام السابق: (label, confidence, is_strong_face).
-    """
-    results, debug_info = [], []
+    """تصنيف عينات MiVOLO بحيث أي نتيجة female أو male صالحة تُقبل ولو لمرة واحدة."""
+    results = []
     for s in samples:
         lbl, conf, has_face = _predict_crop_mivolo(s.get("body"))
-        dbg = {"src": "face+body" if has_face else "body", "mv": f"{lbl}:{conf:.2f}"}
-
         if lbl not in ("female", "male"):
-            dbg["src"] = "none"
             results.append(("unknown", 0.0, False))
         elif has_face:
             if conf >= FACE_HIGH_CONFIDENCE:
@@ -382,95 +390,27 @@ def classify_samples_mivolo(samples: list):
             elif conf >= FACE_MIN_CONFIDENCE:
                 results.append((lbl, conf, False))
             else:
-                results.append(("unknown", conf, False))
+                results.append((lbl, conf, False))
         else:
             if conf >= BODY_MIN_CONFIDENCE:
                 results.append((lbl, conf * BODY_ONLY_WEIGHT, False))
             else:
-                results.append(("unknown", conf, False))
-        debug_info.append(dbg)
-    return results, debug_info
+                results.append((lbl, conf, False))
+    return results
 
-def _finalize_track_decision(v: dict, target_gender: str):
-    """
-    حسم قرار المسار بعد تجميع وتصنيف عينات هذا الشخص عبر الفيديو.
-    إذا ظهرت عينة واحدة على الأقل مطابقة للجندر المستهدف (target_gender)، تُعدّ نتيجة قاطعة لاعتماد كامل الـ Object.
-    """
-    f_votes = v["female_votes"]
-    m_votes = v["male_votes"]
-    f_weight = v["female_weight"]
-    m_weight = v["male_weight"]
-    is_untracked = bool(v.get("is_untracked", False))
-
-    if target_gender == "female":
-        if is_untracked:
-            if f_votes >= 2 and f_weight > max(1.6, m_weight * 1.8):
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "untracked_confirmed_female"
-            elif v["strong_face_female"] and f_weight >= 0.95 and m_weight == 0.0 and v["samples"] <= 2:
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "untracked_single_strong_female"
-            elif (v["strong_face_male"] and f_weight == 0.0) or (m_weight > f_weight):
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "untracked_opposite_male"
-            else:
-                v["resolved_gender"] = "unknown"
-                v["decision_reason"] = "untracked_insufficient_female_evidence"
-        else:
-            if v["strong_face_female"] and m_weight == 0.0:
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "strong_face_female"
-            elif f_votes >= MIN_CONFIRM_VOTES and f_weight > max(1.8, m_weight * 1.8):
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "confirmed_target_female"
-            elif f_votes >= 2 and f_weight > max(1.3, m_weight * 1.8):
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "final_weighted_female"
-            elif (v["strong_face_male"] and f_weight == 0.0) or (m_votes >= 2 and m_weight > f_weight * 1.4) or (m_weight > f_weight):
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "confirmed_opposite_male"
-            else:
-                v["resolved_gender"] = "unknown"
-                v["decision_reason"] = "insufficient_female_evidence"
-
-    elif target_gender == "male":
-        if is_untracked:
-            if m_votes >= 2 and m_weight > max(1.6, f_weight * 1.8):
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "untracked_confirmed_male"
-            elif v["strong_face_male"] and m_weight >= 0.95 and f_weight == 0.0 and v["samples"] <= 2:
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "untracked_single_strong_male"
-            elif (v["strong_face_female"] and m_weight == 0.0) or (f_weight > m_weight):
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "untracked_opposite_female"
-            else:
-                v["resolved_gender"] = "unknown"
-                v["decision_reason"] = "untracked_insufficient_male_evidence"
-        else:
-            if v["strong_face_male"] and f_weight == 0.0:
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "strong_face_male"
-            elif m_votes >= MIN_CONFIRM_VOTES and m_weight > max(1.8, f_weight * 1.8):
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "confirmed_target_male"
-            elif m_votes >= 2 and m_weight > max(1.3, f_weight * 1.8):
-                v["resolved_gender"] = "male"
-                v["decision_reason"] = "final_weighted_male"
-            elif (v["strong_face_female"] and m_weight == 0.0) or (f_votes >= 2 and f_weight > m_weight * 1.4) or (f_weight > m_weight):
-                v["resolved_gender"] = "female"
-                v["decision_reason"] = "confirmed_opposite_female"
-            else:
-                v["resolved_gender"] = "unknown"
-                v["decision_reason"] = "insufficient_male_evidence"
-    else:
-        v["resolved_gender"] = "unknown"
-        v["decision_reason"] = "no_target"
-
-    v["decided"] = True
+def apply_full_frame_blur(frame: np.ndarray, ksize: int) -> np.ndarray:
+    """تطبيق بلور كامل على الشاشة بأكملها خلال مدة الـ Object المحددة."""
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return frame
+    src = np.ascontiguousarray(frame)
+    if src.ndim == 2:
+        src = cv2.cvtColor(src, cv2.COLOR_GRAY2BGR)
+    elif src.ndim == 3 and src.shape[2] == 4:
+        src = src[:, :, :3]
+    return cv2.blur(src, (ksize, ksize))
 
 def apply_local_roi_blur(frame: np.ndarray, alpha: np.ndarray, ksize: int) -> np.ndarray:
-    """تطبيق البلور والمزج بأمان كامل على كامل الإطار أو المستطيل المحدد بدون أي عدم تطابق أبعاد."""
+    """تطبيق البلور والمزج بأمان كامل على كامل الإطار أو المستطيل المحدد."""
     if frame is None or getattr(frame, "size", 0) == 0 or alpha is None or getattr(alpha, "size", 0) == 0:
         return frame
 
@@ -513,7 +453,6 @@ def apply_local_roi_blur(frame: np.ndarray, alpha: np.ndarray, ksize: int) -> np
     if roi_a.shape[:2] != (rh, rw):
         roi_a = cv2.resize(roi_a, (rw, rh), interpolation=cv2.INTER_LINEAR)
 
-    # حساب كل قناة بشكل صريح لضمان عدم حدوث أي اختلاف في أبعاد المصفوفات
     for c in range(3):
         ch_orig = roi_orig[:, :, c]
         ch_blur = roi_blur[:, :, c]
@@ -522,7 +461,124 @@ def apply_local_roi_blur(frame: np.ndarray, alpha: np.ndarray, ksize: int) -> np
 
     return out_frame
 
-async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, Ranges, gender_filter="all"):
+async def ask_user_object_approval(
+    client: Client,
+    chat_id: int,
+    user_id: int,
+    work_dir: str,
+    preview_img: np.ndarray,
+    question_text: str,
+) -> str:
+    """إرسال صورة الفريم الكامل المظللة للعنصر على تيليجرام مع أزرار (نعم / لا / بلور كامل)."""
+    req_id = uuid.uuid4().hex[:10]
+    img_path = os.path.join(work_dir, f"preview_{req_id}.jpg")
+    final_preview = _upscale_preview_if_small(preview_img, PREVIEW_MIN_SIDE)
+    cv2.imwrite(img_path, final_preview)
+
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    PENDING_APPROVALS[req_id] = {"user_id": user_id, "future": fut}
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ نعم", callback_data=f"blur_dec:{req_id}:yes"),
+            InlineKeyboardButton("❌ لا", callback_data=f"blur_dec:{req_id}:no"),
+        ],
+        [
+            InlineKeyboardButton("🌫️ بلور كامل", callback_data=f"blur_dec:{req_id}:full_blur"),
+        ]
+    ])
+
+    sent_msg = None
+    try:
+        sent_msg = await client.send_photo(
+            chat_id=chat_id,
+            photo=img_path,
+            caption=question_text,
+            reply_markup=keyboard,
+        )
+        decision = await fut
+        return str(decision)
+    finally:
+        PENDING_APPROVALS.pop(req_id, None)
+        if sent_msg is not None:
+            try:
+                await sent_msg.delete()
+            except Exception:
+                pass
+        if os.path.exists(img_path):
+            try:
+                os.remove(img_path)
+            except OSError:
+                pass
+
+def compute_track_spans(frame_records: dict) -> dict:
+    """إرجاع قاموس {track_key: (start_frame, end_frame)} لجميع العناصر المسجلة."""
+    spans = {}
+    for f_num, records in frame_records.items():
+        for tid, _is_untracked, _bin_mask in records:
+            if tid not in spans:
+                spans[tid] = [f_num, f_num]
+            else:
+                if f_num < spans[tid][0]:
+                    spans[tid][0] = f_num
+                if f_num > spans[tid][1]:
+                    spans[tid][1] = f_num
+    return {k: (v[0], v[1]) for k, v in spans.items()}
+
+def compute_occurrence_segment(
+    frame_records: dict,
+    track_key,
+    anchor_frame: int,
+    max_gap_frames: int,
+):
+    """
+    حساب المقطع الزمني المتصل الفعلي لظهور العنصر حول إطار العينة (anchor_frame)
+    مع السماح بفجوات قصيرة (max_gap_frames) لتجنب امتداد track_key لظهور سابق/لاحق منفصل.
+    """
+    present_frames = sorted(
+        f_num for f_num, recs in frame_records.items()
+        if any(r[0] == track_key for r in recs)
+    )
+    if not present_frames:
+        return anchor_frame, anchor_frame
+
+    # تجميع الفريمات إلى مقاطع متصلة (يفصل بينها فجوة أكبر من max_gap_frames)
+    segments = []
+    seg_start = present_frames[0]
+    seg_end = present_frames[0]
+    for f_num in present_frames[1:]:
+        if (f_num - seg_end) <= max_gap_frames:
+            seg_end = f_num
+        else:
+            segments.append((seg_start, seg_end))
+            seg_start = f_num
+            seg_end = f_num
+    segments.append((seg_start, seg_end))
+
+    # اختيار المقطع الذي يحتوي على anchor_frame أو الأقرب إليه
+    for s_f, e_f in segments:
+        if s_f <= anchor_frame <= e_f:
+            return s_f, e_f
+
+    nearest_s, nearest_e = min(
+        segments,
+        key=lambda seg: min(abs(seg[0] - anchor_frame), abs(seg[1] - anchor_frame))
+    )
+    return nearest_s, nearest_e
+
+async def Process_Video_Pro_Segmentation(
+    client: Client,
+    chat_id: int,
+    user_id: int,
+    work_dir: str,
+    file_path: str,
+    replied,
+    BlurRate,
+    isfull,
+    Ranges,
+    gender_filter="all",
+):
     ksize = odd_blur_size(BlurRate)
     base_no_ext, _ = os.path.splitext(file_path)
     raw_out_path = f"{base_no_ext}_RawBlur.avi"
@@ -560,14 +616,16 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
                         ranges.append((start_f, end_f))
 
         use_gender_filter = (gender_filter in ("male", "female")) and (mivolo_predictor is not None)
+        ask_for_all_objects = (gender_filter == "all")
 
         # =====================================================================
         # المرحلة 1/3: استخراج جميع الـ Objects وتتبّعها وحفظ الأقنعة + القصاصات
         # =====================================================================
         frame_records = {}
         collected_samples = {}       # track_key -> list of sample dicts
+        first_seen_preview = {}      # track_key -> best preview dict for "all" mode
         last_sample_frame = {}       # track_key -> last frame index sampled
-        untracked_buckets = []       # list of dicts for tid < 0 proximity buckets
+        untracked_buckets = []
         next_untracked_id = -1000
         sample_interval_frames = max(1, int(round(fps * SAMPLE_INTERVAL_SEC)))
         max_pool_per_track = max(MAX_SAMPLES_PER_TRACK * 3, 24)
@@ -631,7 +689,7 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
 
                     full_m = None
                     sample = None
-                    if use_gender_filter or is_untracked:
+                    if use_gender_filter or ask_for_all_objects or is_untracked:
                         full_m = cv2.resize(
                             bin_mask.astype(np.float32),
                             (width, height),
@@ -664,184 +722,193 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
 
                     records_this_frame.append((track_key, is_untracked, bin_mask))
 
-                    if use_gender_filter and sample is not None:
-                        last_f = last_sample_frame.get(track_key, -999999)
-                        if (ret_num - last_f) >= sample_interval_frames:
-                            sample["frame_num"] = ret_num
-                            sample["sec"] = round(ret_num / fps, 2)
-                            sample["is_untracked"] = is_untracked
-                            pool = collected_samples.setdefault(track_key, [])
-                            pool.append(sample)
-                            if len(pool) > max_pool_per_track:
-                                pool.sort(key=lambda x: x["quality_score"], reverse=True)
-                                del pool[max_pool_per_track:]
-                            last_sample_frame[track_key] = ret_num
+                    if sample is not None:
+                        sample["frame_num"] = ret_num
+                        sample["sec"] = round(ret_num / fps, 2)
+                        sample["is_untracked"] = is_untracked
+
+                        if ask_for_all_objects:
+                            prev_best = first_seen_preview.get(track_key)
+                            if prev_best is None or sample["quality_score"] > prev_best["quality_score"]:
+                                first_seen_preview[track_key] = sample
+
+                        if use_gender_filter:
+                            last_f = last_sample_frame.get(track_key, -999999)
+                            if (ret_num - last_f) >= sample_interval_frames:
+                                pool = collected_samples.setdefault(track_key, [])
+                                pool.append(sample)
+                                if len(pool) > max_pool_per_track:
+                                    pool.sort(key=lambda x: x["quality_score"], reverse=True)
+                                    del pool[max_pool_per_track:]
+                                last_sample_frame[track_key] = ret_num
 
                 frame_records[ret_num] = records_this_frame
 
         # =====================================================================
-        # المرحلة 2/3: فحص الجندر وفصل المقاطع المتناوبة (مثل ذكر -> أنثى -> ذكر) كـ Objects مستقلة
+        # المرحلة 2/3: الفحص وأخذ تأكيد المستخدم لكل Object + إدارة full_blur
         # =====================================================================
-        track_votes = {}
         approved_tids = set()
-        split_boundaries = {}  # orig_tid -> list of (start_frame_num, sub_tid)
-        split_tids = set()
-        sample_logs = []
+        full_blur_frames = set()
+        safety_margin_frames = max(1, int(round(fps * FULL_BLUR_SAFETY_SEC)))
+        max_gap_frames = max(2, int(round(fps * 1.0)))
+
+        track_spans = compute_track_spans(frame_records)
+        candidates = []
 
         if use_gender_filter:
             await safe_edit_text(
                 replied,
-                f"🧠 المرحلة 2/3 (فحص الجندر وفصل المقاطع لـ {len(collected_samples)} شخص/مسار)...",
+                f"🧠 المرحلة 2/3 (فحص الجندر لـ {len(collected_samples)} شخص/مسار)...",
                 last_edit_ref,
                 force=True,
             )
-
             t0_gender = time.perf_counter()
 
-            # تصنيف جميع العينات المجمعة زمنياً لكل مسار أصلي أولاً
-            ordered_items = []
             for orig_tid, pool in collected_samples.items():
                 chron_pool = sorted(pool, key=lambda x: x["frame_num"])
-                for s in chron_pool:
-                    ordered_items.append((orig_tid, s))
+                preds = classify_samples_mivolo(chron_pool)
 
-            if ordered_items:
-                all_samples = [s for _, s in ordered_items]
-                all_preds, all_dbg = classify_samples_mivolo(all_samples)
-                preds_by_tid = {}
-                for (orig_tid, s), pred, dbg in zip(ordered_items, all_preds, all_dbg):
-                    preds_by_tid.setdefault(orig_tid, []).append((s, pred, dbg))
-
-                sub_pools = {}
-                for orig_tid, items in preds_by_tid.items():
-                    seg_idx = 0
-                    cur_sub_tid = f"{orig_tid}_s{seg_idx}"
-                    cur_gender = None
-                    pending_gender = None
-                    pending_count = 0
-                    pending_start_frame = None
-                    boundaries = [(0, cur_sub_tid)]
-
-                    for s, (g_label, g_conf, is_strong_face), dbg in items:
-                        f_num = int(s["frame_num"])
-                        if g_label in ("male", "female"):
-                            if cur_gender is None:
-                                cur_gender = g_label
-                                pending_gender = None
-                                pending_count = 0
-                            elif g_label == cur_gender:
-                                pending_gender = None
-                                pending_count = 0
-                            else:
-                                if pending_gender == g_label:
-                                    pending_count += 1
-                                else:
-                                    pending_gender = g_label
-                                    pending_count = 1
-                                    pending_start_frame = f_num
-
-                                # فصل مقطع جديد:
-                                # - عند الدخول للجندر المستهدف: نبدأ مبكراً (وجه حاسم أو عينتان متتاليتان) حتى لا يفوت بداية الكلام.
-                                # - عند الخروج من الجندر المستهدف: نطلب 3 عينات متتالية (أو وجه حاسم + عينة) حتى لا ينقطع الكلام بسبب فلتة عابرة.
-                                entering_target = (g_label == gender_filter)
-                                should_split = (
-                                    (entering_target and (is_strong_face or pending_count >= 2))
-                                    or ((not entering_target) and (pending_count >= 3 or (is_strong_face and pending_count >= 2)))
-                                )
-                                if should_split:
-                                    seg_idx += 1
-                                    cur_sub_tid = f"{orig_tid}_s{seg_idx}"
-                                    split_frame = pending_start_frame if pending_start_frame is not None else f_num
-                                    boundaries.append((split_frame, cur_sub_tid))
-                                    cur_gender = g_label
-                                    pending_gender = None
-                                    pending_count = 0
-                                    pending_start_frame = None
-
-                        s_copy = dict(s)
-                        s_copy["_pred"] = (g_label, g_conf, is_strong_face)
-                        s_copy["_dbg"] = dbg
-                        s_copy["_sub_tid"] = cur_sub_tid
-                        sub_pools.setdefault(cur_sub_tid, []).append(s_copy)
-
-                    if seg_idx > 0:
-                        split_tids.add(orig_tid)
-                        split_boundaries[orig_tid] = boundaries
-                        print(f"✂️ [TRACK_SPLIT] tid={orig_tid} split into {len(boundaries)} segments: {boundaries}")
-
-                selected_per_sub = {}
-                for sub_tid, spool in sub_pools.items():
-                    chosen = _select_diverse_samples(spool, MAX_SAMPLES_PER_TRACK)
-                    selected_per_sub[sub_tid] = chosen
-                    is_untracked = any(s.get("is_untracked", False) for s in chosen)
-                    v = {
-                        "female_votes": 0,
-                        "male_votes": 0,
-                        "female_weight": 0.0,
-                        "male_weight": 0.0,
-                        "strong_face_female": False,
-                        "strong_face_male": False,
-                        "samples": 0,
-                        "is_untracked": is_untracked,
-                        "decided": False,
-                        "resolved_gender": None,
-                        "decision_reason": None
-                    }
-                    total_for_sub = len(chosen)
-                    for sample_obj in chosen:
-                        g_label, g_conf, is_strong_face = sample_obj["_pred"]
-                        dbg = sample_obj["_dbg"]
-                        v["samples"] += 1
-
-                        if g_label == "female":
-                            v["female_votes"] += 1
-                            v["female_weight"] += g_conf
-                            if is_strong_face:
-                                v["strong_face_female"] = True
-                        elif g_label == "male":
-                            v["male_votes"] += 1
-                            v["male_weight"] += g_conf
-                            if is_strong_face:
-                                v["strong_face_male"] = True
-
-                        entry = (
-                            f"tid={sub_tid} f={sample_obj['frame_num']}({sample_obj['sec']}s) "
-                            f"s#{v['samples']}/{total_for_sub} "
-                            f"src={dbg['src']} MV={dbg['mv']} -> {g_label}:{g_conf:.2f} "
-                            f"W=(F:{v['female_weight']:.2f}, M:{v['male_weight']:.2f})"
-                        )
-                        sample_logs.append(entry)
-                        print(f"🧪 [STAGE2_SAMPLE] {entry}")
-
-                    _finalize_track_decision(v, gender_filter)
-                    track_votes[sub_tid] = v
-                    if v["resolved_gender"] == gender_filter:
-                        approved_tids.add(sub_tid)
-                    print(
-                        f"⏹️ [STAGE2_DECISION] tid={sub_tid} target={gender_filter} "
-                        f"samples={v['samples']}/{MAX_SAMPLES_PER_TRACK} "
-                        f"W=(F:{v['female_weight']:.2f}, M:{v['male_weight']:.2f}) -> {v['resolved_gender']} "
-                        f"[{v['decision_reason']}, approved={sub_tid in approved_tids}]"
+                matching_pairs = [
+                    (s, pred) for s, pred in zip(chron_pool, preds)
+                    if pred[0] == gender_filter
+                ]
+                if matching_pairs:
+                    best_sample, (g_label, g_conf, _) = max(
+                        matching_pairs, key=lambda pair: pair[0]["quality_score"]
                     )
-
-            t_stage2_gender = time.perf_counter() - t0_gender
-            print(f"⚡ Stage 2 Approved ({gender_filter}): {sorted(approved_tids, key=lambda x: (0, x) if isinstance(x, int) else (1, str(x)))} | Total samples: {len(sample_logs)}")
+                    s_f, e_f = compute_occurrence_segment(
+                        frame_records, orig_tid, best_sample["frame_num"], max_gap_frames
+                    )
+                    candidates.append({
+                        "track_key": orig_tid,
+                        "sample": best_sample,
+                        "conf": g_conf,
+                        "start_frame": s_f,
+                        "end_frame": e_f,
+                    })
 
             collected_samples.clear()
 
-        def _resolve_effective_tid(orig_tid, frame_num: int):
-            if orig_tid not in split_tids:
-                return orig_tid
-            active_sub = f"{orig_tid}_s0"
-            for start_f, sub_id in split_boundaries.get(orig_tid, ()):
-                if frame_num >= start_f:
-                    active_sub = sub_id
-                else:
-                    break
-            return active_sub
+        elif ask_for_all_objects:
+            await safe_edit_text(
+                replied,
+                f"🧠 المرحلة 2/3 (عرض {len(first_seen_preview)} عنصر لتأكيد البلور واحداً تلو الآخر)...",
+                last_edit_ref,
+                force=True,
+            )
+            t0_gender = time.perf_counter()
+
+            for obj_key, sample_obj in first_seen_preview.items():
+                s_f, e_f = compute_occurrence_segment(
+                    frame_records, obj_key, sample_obj["frame_num"], max_gap_frames
+                )
+                candidates.append({
+                    "track_key": obj_key,
+                    "sample": sample_obj,
+                    "conf": None,
+                    "start_frame": s_f,
+                    "end_frame": e_f,
+                })
+
+            first_seen_preview.clear()
+        else:
+            t0_gender = time.perf_counter()
+
+        # الفرز التفاعلي مع بلور كامل للشاشة على كامل مدى ظهور العنصر المحدد [cur_start..cur_end]
+        idx_cursor = 0
+        total_shown = 0
+        while idx_cursor < len(candidates):
+            total_shown += 1
+            remaining_count = len(candidates) - idx_cursor
+            cur_cand = candidates[idx_cursor]
+            cur_key = cur_cand["track_key"]
+            cur_sample = cur_cand["sample"]
+            cur_start = cur_cand["start_frame"]
+            cur_end = cur_cand["end_frame"]
+
+            start_sec_str = fmt_clock(cur_start / fps)
+            end_sec_str = fmt_clock(cur_end / fps)
+
+            if use_gender_filter:
+                question = (
+                    f"📊 العنصر: `( #{total_shown} | متبقي: {remaining_count} )`\n"
+                    f"🔎 ظهر عنصر بنتيجة **{gender_filter}** (ثقة `{cur_cand['conf']:.2f}` عند `{cur_sample['sec']}s`).\n"
+                    f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`\n"
+                    f"اختر الإجراء المناسب لهذا العنصر:"
+                )
+            else:
+                question = (
+                    f"📊 العنصر: `( #{total_shown} | متبقي: {remaining_count} )`\n"
+                    f"🎯 عنصر مكتشف (`ID: {cur_key}`) عند الثانية `{cur_sample['sec']}s`.\n"
+                    f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`\n"
+                    f"اختر الإجراء المناسب لهذا العنصر:"
+                )
+
+            decision = await ask_user_object_approval(
+                client=client,
+                chat_id=chat_id,
+                user_id=user_id,
+                work_dir=work_dir,
+                preview_img=cur_sample.get("preview"),
+                question_text=question,
+            )
+
+            if decision == "yes":
+                approved_tids.add(cur_key)
+                idx_cursor += 1
+
+            elif decision == "full_blur":
+                # تغطية كامل مدى ظهور العنصر المحدد من cur_start إلى cur_end بدون تقطّع
+                active_start = cur_start
+                active_end = cur_end
+                full_blur_frames.update(range(active_start, active_end + 1))
+
+                # مراجعة الـ Objects الأخرى التي قد تزامنه في نفس المدة
+                new_remaining = []
+                for other in candidates[idx_cursor + 1:]:
+                    o_key = other["track_key"]
+                    o_start = other["start_frame"]
+                    o_end = other["end_frame"]
+
+                    overlaps = (o_start <= active_end) and (o_end >= active_start)
+                    if not overlaps:
+                        new_remaining.append(other)
+                        continue
+
+                    if o_end <= active_end:
+                        # لا تتخطى مدة الـ Object الأول -> تُستبعد
+                        approved_tids.discard(o_key)
+                        for f_num, recs in frame_records.items():
+                            if active_start <= f_num <= active_end:
+                                frame_records[f_num] = [r for r in recs if r[0] != o_key]
+                    else:
+                        # تتخطى مدة الـ Object الأول -> تُبقى وتُعدّل نقطة بدئها إلى قرب نهاية الأول لتفادي أي تسريب
+                        new_start = max(o_start, (active_end + 1) - safety_margin_frames)
+                        new_start = min(new_start, o_end)
+                        other["start_frame"] = new_start
+
+                        for f_num in list(frame_records.keys()):
+                            if active_start <= f_num < new_start:
+                                frame_records[f_num] = [
+                                    r for r in frame_records[f_num] if r[0] != o_key
+                                ]
+
+                        if other["sample"].get("frame_num", 0) < new_start:
+                            other["sample"]["frame_num"] = new_start
+                            other["sample"]["sec"] = round(new_start / fps, 2)
+
+                        new_remaining.append(other)
+
+                candidates[idx_cursor + 1:] = new_remaining
+                idx_cursor += 1
+
+            else:
+                idx_cursor += 1
+
+        t_stage2_gender = time.perf_counter() - t0_gender
 
         # =====================================================================
-        # المرحلة 3/3: تطبيق البلور على الأقنعة المعتمدة من أول ظهور للـ Object
+        # المرحلة 3/3: تطبيق البلور الكامل في مدة الـ Object فقط أو البلور الموضعي
         # =====================================================================
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
@@ -859,9 +926,18 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
         def write_buffered_item(item):
             nonlocal t_stage3_blur
             t0 = time.perf_counter()
-            buf_frame, buf_alpha = item
+            buf_f_num, buf_frame, buf_alpha = item
             if buf_frame.shape[1] != width or buf_frame.shape[0] != height:
                 buf_frame = cv2.resize(buf_frame, (width, height), interpolation=cv2.INTER_LINEAR)
+
+            if buf_f_num in full_blur_frames:
+                blurred_full = apply_full_frame_blur(buf_frame, ksize)
+                if blurred_full.shape[1] != width or blurred_full.shape[0] != height:
+                    blurred_full = cv2.resize(blurred_full, (width, height), interpolation=cv2.INTER_LINEAR)
+                out.write(blurred_full)
+                t_stage3_blur += time.perf_counter() - t0
+                return
+
             if buf_alpha.shape[1] != width or buf_alpha.shape[0] != height:
                 buf_alpha = cv2.resize(buf_alpha, (width, height), interpolation=cv2.INTER_LINEAR)
 
@@ -895,8 +971,7 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
             if records:
                 combined_small = None
                 for tid, _is_untracked, bin_mask in records:
-                    eff_tid = _resolve_effective_tid(tid, ret_num) if use_gender_filter else tid
-                    if (not use_gender_filter) or (eff_tid in approved_tids):
+                    if tid in approved_tids:
                         if bin_mask.ndim > 2:
                             bin_mask = bin_mask[..., 0]
                         if combined_small is None:
@@ -930,11 +1005,11 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
                     for i in range(1, lookback + 1):
                         idx = buf_len - i
                         back_weight = max(0.35, 1.0 - (i / (pre_roll_frames + 1)) * 0.65)
-                        prev_f, prev_a = buffer[idx]
+                        prev_f_num, prev_f, prev_a = buffer[idx]
                         if prev_a.shape != alpha.shape:
                             prev_a = cv2.resize(prev_a, (width, height), interpolation=cv2.INTER_LINEAR)
                         updated_a = np.maximum(prev_a, alpha * back_weight)
-                        buffer[idx] = (prev_f, updated_a)
+                        buffer[idx] = (prev_f_num, prev_f, updated_a)
                 elif hold_counter > 0:
                     hold_counter -= 1
                     decay = (hold_counter + 1) / (max_hold_frames + 1)
@@ -956,7 +1031,7 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
                 alpha = np.zeros((height, width), dtype=np.float32)
                 last_alpha = alpha
 
-            buffer.append((frame, alpha))
+            buffer.append((ret_num, frame, alpha))
             while len(buffer) > pre_roll_frames + 1:
                 write_buffered_item(buffer.pop(0))
 
@@ -975,7 +1050,7 @@ async def Process_Video_Pro_Segmentation(file_path, replied, BlurRate, isfull, R
             print(
                 f"📊 3-Stage Timing over {processed_frames_cnt} frames | "
                 f"Stage1(YOLO): {t_stage1_track:.2f}s ({(t_stage1_track/processed_frames_cnt)*1000:.1f}ms/f) | "
-                f"Stage2(Gender): {t_stage2_gender:.2f}s | "
+                f"Stage2(Approval): {t_stage2_gender:.2f}s | "
                 f"Stage3(Blur): {t_stage3_blur:.2f}s ({(t_stage3_blur/processed_frames_cnt)*1000:.1f}ms/f)"
             )
 
@@ -993,6 +1068,29 @@ def get_user_cfg(user_id: int) -> dict:
     if user_id not in Settings_Dict:
         Settings_Dict[user_id] = {'BlurRate': '', 'isfull': True, 'Ranges': '', 'Gender': 'all'}
     return Settings_Dict[user_id]
+
+@bot.on_callback_query(filters.regex(r"^blur_dec:([^:]+):(yes|no|full_blur)$"))
+async def _blur_decision_callback(client, callback_query):
+    req_id, choice = callback_query.matches[0].group(1), callback_query.matches[0].group(2)
+    entry = PENDING_APPROVALS.get(req_id)
+    if entry is None:
+        await callback_query.answer("⚠️ انتهت صلاحية هذا الطلب.", show_alert=True)
+        return
+
+    if callback_query.from_user.id != entry["user_id"]:
+        await callback_query.answer("⚠️ هذا السؤال خاص بمستخدم آخر.", show_alert=True)
+        return
+
+    fut = entry["future"]
+    if not fut.done():
+        fut.set_result(choice)
+
+    labels = {
+        "yes": "تم تسجيل اختيارك: نعم",
+        "no": "تم تسجيل اختيارك: لا",
+        "full_blur": "تم تسجيل اختيارك: بلور كامل",
+    }
+    await callback_query.answer(labels.get(choice, "تم التسجيل"))
 
 @bot.on_message(filters.command('start') & filters.private)
 async def command_start(client, message):
@@ -1027,7 +1125,7 @@ async def _text_handler(client, message):
     if text in ['11', '31', '109', '185', '261', '491']:
         cfg['BlurRate'] = text
         await message.reply_text(
-            "اختر الجندر المستهدف للبلور (تصويت موزون صارم لتجنب التظليل الخاطئ):",
+            "اختر الجندر المستهدف للبلور:",
             reply_markup=ReplyKeyboardMarkup([
                 [KeyboardButton("الكل"), KeyboardButton("إناث فقط"), KeyboardButton("ذكور فقط")]
             ], resize_keyboard=True)
@@ -1042,7 +1140,7 @@ async def _text_handler(client, message):
 
         if cfg['Gender'] != 'all' and mivolo_predictor is None:
             await message.reply_text(
-                "⚠️ تنبيه: تعذر تهيئة نموذج MiVOLO؛ سيتم تطبيق البلور على الكل."
+                "⚠️ تنبيه: تعذر تهيئة نموذج MiVOLO؛ سيتم عرض العناصر للتأكيد اليدوي."
             )
 
         await message.reply_text(
@@ -1087,12 +1185,16 @@ async def _video_handler(client, message):
     try:
         vid_path = await message.download(file_name=os.path.join(user_dir, ""))
         blurred_vid, blur_inspect_elapsed = await Process_Video_Pro_Segmentation(
-            vid_path,
-            replied,
-            cfg['BlurRate'],
-            cfg['isfull'],
-            cfg['Ranges'],
-            cfg.get('Gender', 'all')
+            client=client,
+            chat_id=message.chat.id,
+            user_id=user_id,
+            work_dir=user_dir,
+            file_path=vid_path,
+            replied=replied,
+            BlurRate=cfg['BlurRate'],
+            isfull=cfg['isfull'],
+            Ranges=cfg['Ranges'],
+            gender_filter=cfg.get('Gender', 'all'),
         )
         time_str = format_elapsed_min_sec(blur_inspect_elapsed)
         await replied.edit_text(
@@ -1113,7 +1215,7 @@ async def _video_handler(client, message):
 def main():
     Cleanup_Work_Dir(Base_Dl_Dir)
     bot.start()
-    print("✅ Pro Segmentation Bot (3-Stage Pipeline: YOLO -> Weighted Gender -> Blur) is ONLINE!")
+    print("✅ Pro Segmentation Bot (3-Stage Pipeline + Interactive User Approval) is ONLINE!")
     try:
         idle()
     finally:
