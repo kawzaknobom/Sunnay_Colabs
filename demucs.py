@@ -19,6 +19,7 @@ from pyrogram.errors import FloodWait
 from pyrogram.types import KeyboardButton, ReplyKeyboardMarkup
 import audioread
 import cv2
+import torch
 
 ######### Constants
 
@@ -29,6 +30,51 @@ Video_Forms = (".mp4", ".mkv", ".mov", ".avi", ".wmv", ".avchd", ".webm", ".flv"
 Image_forms = (".jpg", ".png", ".tif", "webp")
 seg_per_sec = 1200
 DEMUCS_MODEL = os.getenv('DEMUCS_MODEL', 'mdx_extra')
+
+FORCE_GPU_ENV = os.getenv('USE_GPU', '').strip().lower()
+TORCH_HAS_CUDA = torch.cuda.is_available()
+
+def _has_opencv_cuda() -> bool:
+    try:
+        return hasattr(cv2, 'cuda') and cv2.cuda.getCudaEnabledDeviceCount() > 0
+    except Exception:
+        return False
+
+OPENCV_HAS_CUDA = _has_opencv_cuda()
+
+def _detect_ffmpeg_nvenc() -> bool:
+    if FORCE_GPU_ENV in ('0', 'false', 'no', 'off'):
+        return False
+    if not TORCH_HAS_CUDA and FORCE_GPU_ENV not in ('1', 'true', 'yes', 'on'):
+        return False
+    try:
+        enc_res = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if 'h264_nvenc' not in (enc_res.stdout or ''):
+            return False
+        test_res = subprocess.run(
+            [
+                'ffmpeg', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=0.1',
+                '-c:v', 'h264_nvenc', '-f', 'null', '-',
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=8,
+        )
+        return test_res.returncode == 0
+    except Exception:
+        return False
+
+FFMPEG_USE_NVENC = _detect_ffmpeg_nvenc()
+print(
+    f"⚙️ GPU Status -> CUDA: {TORCH_HAS_CUDA} | FFmpeg NVENC: {FFMPEG_USE_NVENC} | OpenCV CUDA: {OPENCV_HAS_CUDA}",
+    flush=True,
+)
 
 Token = str(Bot_Token or "")
 Token_Identifier = Token.split(':')[0] if ':' in Token else 'demucs_bot'
@@ -128,7 +174,7 @@ async def Aud_Merge(Txt_File: str, out_path: str = None) -> str:
     Mp3_File = out_path or os.path.join(mainDir, f"{Path(Txt_File).stem}_Merged.mp3")
     await run_cmd([
         'ffmpeg', '-y', '-f', 'concat', '-safe', '0',
-        '-i', Txt_File, '-c:a', 'libmp3lame', '-q:a', '2', Mp3_File
+        '-i', Txt_File, '-c:a', 'libmp3lame', '-q:a', '2', Mp3_File,
     ])
     await Check_File(Txt_File)
     return Mp3_File
@@ -136,9 +182,21 @@ async def Aud_Merge(Txt_File: str, out_path: str = None) -> str:
 async def Encode_Vid(File: str) -> str:
     p = Path(File)
     Mp4_File = str(p.with_name(f"{p.stem}_encoded.mp4"))
+    if FFMPEG_USE_NVENC:
+        try:
+            await run_cmd([
+                'ffmpeg', '-y', '-hwaccel', 'cuda', '-i', File,
+                '-c:a', 'aac', '-b:a', '128k',
+                '-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-pix_fmt', 'yuv420p',
+                Mp4_File,
+            ])
+            return Mp4_File
+        except Exception as e:
+            print(f"⚠️ Encode_Vid NVENC fallback to CPU libx264: {e}", flush=True)
+
     await run_cmd([
         'ffmpeg', '-y', '-i', File,
-        '-c:a', 'aac', '-codec:v', 'h264', '-b:v', '1000k', Mp4_File
+        '-c:a', 'aac', '-codec:v', 'h264', '-b:v', '1000k', Mp4_File,
     ])
     return Mp4_File
 
@@ -154,22 +212,57 @@ async def Get_Stream_Dur(File: str) -> int:
     finally:
         await Check_File(temp_mp3)
 
+def _read_first_frame_gpu_or_cpu(media_path: str):
+    """قراءة أول إطار من الفيديو باستخدام OpenCV CUDA عند توفره أو CPU كبديل."""
+    if OPENCV_HAS_CUDA:
+        try:
+            reader = cv2.cudacodec.createVideoReader(media_path)
+            ok, gpu_frame = reader.nextFrame()
+            if ok and gpu_frame is not None and not gpu_frame.empty():
+                frame = gpu_frame.download()
+                if frame is not None and getattr(frame, 'size', 0) > 0:
+                    return frame
+        except Exception as e:
+            print(f"⚠️ OpenCV CUDA reader fallback to CPU: {e}", flush=True)
+
+    cam = cv2.VideoCapture(media_path)
+    try:
+        ret, frame = cam.read()
+        if ret and frame is not None and getattr(frame, 'size', 0) > 0:
+            return frame
+        return None
+    finally:
+        cam.release()
+
+def resize_frame_gpu_or_cpu(frame, width: int, height: int):
+    """تغيير أبعاد الإطار على GPU عبر cv2.cuda عند توفره أو CPU كبديل."""
+    if frame is None or getattr(frame, 'size', 0) == 0:
+        return frame
+    if OPENCV_HAS_CUDA:
+        try:
+            g_src = cv2.cuda_GpuMat()
+            g_src.upload(frame)
+            g_dst = cv2.cuda.resize(g_src, (width, height), interpolation=cv2.INTER_LINEAR)
+            return g_dst.download()
+        except Exception:
+            pass
+    return cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+
 async def Cv2_PicCap(Media_Path: str) -> str:
     p = Path(Media_Path)
     Thumb_Nail = str(p.with_name(f"{p.stem}_Thumb.jpg"))
-    cam = cv2.VideoCapture(Media_Path)
-    ret, frame = cam.read()
-    cam.release()
-    if ret and frame is not None:
+    frame = _read_first_frame_gpu_or_cpu(Media_Path)
+    if frame is not None:
         cv2.imwrite(Thumb_Nail, frame)
         return Thumb_Nail
+
     encoded = await Encode_Vid(Media_Path)
-    cam2 = cv2.VideoCapture(encoded)
-    ret2, frame2 = cam2.read()
-    cam2.release()
-    if ret2 and frame2 is not None:
-        cv2.imwrite(Thumb_Nail, frame2)
-    await Check_File(encoded)
+    try:
+        frame2 = _read_first_frame_gpu_or_cpu(encoded)
+        if frame2 is not None:
+            cv2.imwrite(Thumb_Nail, frame2)
+    finally:
+        await Check_File(encoded)
     return Thumb_Nail
 
 async def Thumbnail_Get(Media_Path: str) -> str:
@@ -220,10 +313,23 @@ async def Msg_Dur(Msg) -> int:
 async def Vid_Mk(Vid: str, Aud: str, out_path: str = None) -> str:
     p = Path(Vid)
     Vid_Res = out_path or str(p.with_name(f"{p.stem}_Merged.mp4"))
+
+    if FFMPEG_USE_NVENC:
+        try:
+            await run_cmd([
+                'ffmpeg', '-y', '-hwaccel', 'cuda', '-i', Vid, '-i', Aud,
+                '-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '192k',
+                '-map', '0:v:0', '-map', '1:a:0', '-shortest', Vid_Res,
+            ])
+            return Vid_Res
+        except Exception as e:
+            print(f"⚠️ Vid_Mk NVENC fallback to CPU copy/encode: {e}", flush=True)
+
     await run_cmd([
         'ffmpeg', '-y', '-i', Vid, '-i', Aud,
         '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
-        '-map', '0:v:0', '-map', '1:a:0', '-shortest', Vid_Res
+        '-map', '0:v:0', '-map', '1:a:0', '-shortest', Vid_Res,
     ])
     return Vid_Res
 
@@ -253,7 +359,7 @@ async def Extract_Uniform_Wav(File: str, start_sec: float, end_sec: float, out_w
         '-t', f"{duration:.3f}",
         '-i', File,
         '-vn', '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le',
-        out_wav
+        out_wav,
     ])
     return out_wav
 
@@ -267,7 +373,7 @@ async def Aud_Scatter(File: str, Seg_Per_Sec: int) -> str:
         await run_cmd([
             'ffmpeg', '-y', '-i', conv_mp3,
             '-f', 'segment', '-segment_time', str(Seg_Per_Sec),
-            '-c:a', 'pcm_s16le', out_pattern
+            '-c:a', 'pcm_s16le', out_pattern,
         ])
     finally:
         await Check_File(conv_mp3)
@@ -306,13 +412,13 @@ async def demucs_func(file_path: str, to_uniform_wav: bool = False) -> str:
             res_path = os.path.join(File_Dir, f"{New_Name}_vocals.wav")
             await run_cmd([
                 'ffmpeg', '-y', '-i', vocal_wav,
-                '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', res_path
+                '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', res_path,
             ])
         else:
             res_path = os.path.join(File_Dir, f"{New_Name}_vocals.mp3")
             await run_cmd([
                 'ffmpeg', '-y', '-i', vocal_wav,
-                '-q:a', '0', res_path
+                '-q:a', '0', res_path,
             ])
         return res_path
     finally:
@@ -340,7 +446,6 @@ async def build_ranges_vocal_track(rmvpath: str, ranges: list, streamdur: int, w
     if not clamped_ranges:
         raise ValueError("جميع النطاقات الزمنية خارج مدة المقطع أو غير صالحة.")
 
-    # تقسيم الخط الزمني الكامل إلى فترات: خارج النطاق (keep_orig=False) وداخل النطاق (keep_orig=True أي عزل موسيقا)
     segments = []
     cursor = 0.0
     for s, e in clamped_ranges:
@@ -375,14 +480,13 @@ async def build_ranges_vocal_track(rmvpath: str, ranges: list, streamdur: int, w
             else:
                 chosen_wav = raw_seg_wav
 
-            # مطابقة طول الجزء بدقة مع مدة الفترة الزمنية (e - s)
             aligned_wav = os.path.join(work_dir, f"seg_{idx:03d}_aligned.wav")
             dur_target = max(0.05, e - s)
             await run_cmd([
                 'ffmpeg', '-y', '-i', chosen_wav,
                 '-af', f"apad=whole_dur={dur_target:.3f},atrim=duration={dur_target:.3f}",
                 '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le',
-                aligned_wav
+                aligned_wav,
             ])
             temp_files.append(aligned_wav)
 
@@ -472,6 +576,11 @@ async def Music_Rmv(rmvmessage, rmvpath: str, streamdur: int, mode: str = 'full'
         if result_path and result_path != vocal_path:
             await Check_File(vocal_path)
         await Check_File(result_path)
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 ######## Bot Cmds
 
