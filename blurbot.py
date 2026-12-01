@@ -1,4 +1,4 @@
-import gc, nest_asyncio, os, sys, asyncio, shutil, time, uuid
+import gc, json, nest_asyncio, os, sys, asyncio, shutil, subprocess, time, uuid
 from types import SimpleNamespace
 nest_asyncio.apply()
 
@@ -31,7 +31,6 @@ def _detect_ffmpeg_nvenc() -> bool:
     if not USE_GPU_IMG_OPS:
         return False
     try:
-        import subprocess
         res = subprocess.run(
             ['ffmpeg', '-hide_banner', '-encoders'],
             stdout=subprocess.PIPE,
@@ -223,6 +222,74 @@ def _safe_remove_file(path: str):
         except OSError:
             pass
 
+def _probe_media_info(file_path: str):
+    """قراءة معلومات الفيديو الحقيقية (المدة، FPS، الأبعاد، وعدد الفريمات) عبر ffprobe مع fallback لـ OpenCV."""
+    duration_sec = 0.0
+    fps = 25.0
+    width = 0
+    height = 0
+    nb_frames = 0
+
+    try:
+        cmd = [
+            'ffprobe', '-v', 'quiet', '-print_format', 'json',
+            '-show_format', '-show_streams', file_path
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout)
+            fmt_dur = float((data.get('format') or {}).get('duration') or 0.0)
+            if fmt_dur > 0:
+                duration_sec = fmt_dur
+            for st in (data.get('streams') or []):
+                if st.get('codec_type') == 'video':
+                    width = int(st.get('width') or 0)
+                    height = int(st.get('height') or 0)
+                    st_dur = float(st.get('duration') or 0.0)
+                    if st_dur > duration_sec:
+                        duration_sec = st_dur
+                    nf = int(st.get('nb_frames') or 0)
+                    if nf > 0:
+                        nb_frames = nf
+                    r_fps = st.get('avg_frame_rate') or st.get('r_frame_rate') or ''
+                    if '/' in r_fps:
+                        num_s, den_s = r_fps.split('/', 1)
+                        num_v, den_v = float(num_s), float(den_s)
+                        if den_v > 0 and (num_v / den_v) > 1.0:
+                            fps = num_v / den_v
+                    break
+    except Exception:
+        pass
+
+    cap = cv2.VideoCapture(file_path)
+    if cap.isOpened():
+        cv_fps = cap.get(cv2.CAP_PROP_FPS)
+        cv_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cv_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        cv_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width <= 0 and cv_w > 0:
+            width = cv_w
+        if height <= 0 and cv_h > 0:
+            height = cv_h
+        if (fps <= 1.0 or fps > 120.0) and cv_fps and cv_fps > 1.0:
+            fps = float(cv_fps)
+        if nb_frames <= 0 and cv_frames > 0:
+            nb_frames = cv_frames
+        if duration_sec <= 0.0 and cv_frames > 0 and fps > 1.0:
+            duration_sec = cv_frames / fps
+        cap.release()
+
+    if duration_sec <= 0.0 and nb_frames > 0 and fps > 1.0:
+        duration_sec = nb_frames / fps
+
+    return {
+        "duration_sec": float(duration_sec),
+        "fps": float(fps),
+        "width": int(width),
+        "height": int(height),
+        "nb_frames": int(nb_frames),
+    }
+
 def _prepare_cache_frame(frame: np.ndarray, max_width: int = PREVIEW_CACHE_MAX_WIDTH) -> np.ndarray:
     """تجهيز نسخة خفيفة من الفريم للمعاينة."""
     if frame is None or getattr(frame, "size", 0) == 0:
@@ -408,34 +475,32 @@ async def get_seconds(clock_time):
         seconds = float(parts[0])
     return (hours * 3600.0) + (minutes * 60.0) + seconds
 
-async def build_effective_ranges(file_path: str, isfull: bool, ranges_str: str):
+async def parse_manual_ranges(ranges_str: str):
+    """تحليل النطاقات الزمنية التي أدخلها المستخدم (نوافذ الفحص والبلور داخل الفيديو الكامل)."""
+    parsed = []
+    if not ranges_str:
+        return parsed
+    for rng in ranges_str.strip().split():
+        if '-' in rng:
+            s_str, e_str = rng.split('-', 1)
+            start_s = await get_seconds(s_str)
+            end_s = await get_seconds(e_str)
+            if end_s > start_s:
+                parsed.append((start_s, end_s))
+    return parsed
+
+async def build_effective_ranges(file_path: str, isfull: bool, ranges_str: str, media_info: dict = None):
     """
-    1) إذا زادت مدة المقطع عن 10 دقائق (في وضع الفيديو الكامل) يُقسَّم تلقائياً إلى أجزاء مدة كل منها 10 دقائق.
-    2) إذا أدخل المستخدم نطاقات يدوية يُحلِّلها كما هي.
+    1) إذا أدخل المستخدم نطاقات يدوية يُرجعها كنوافذ فحص وبلور داخل الفيديو الكامل (دون قص الفيديو).
+    2) إذا زادت مدة المقطع عن 10 دقائق في وضع الفيديو الكامل يُقسَّم تلقائياً إلى أجزاء مدة كل منها 10 دقائق.
     """
     if not isfull and ranges_str:
-        parsed = []
-        for rng in ranges_str.strip().split():
-            if '-' in rng:
-                s_str, e_str = rng.split('-', 1)
-                start_s = await get_seconds(s_str)
-                end_s = await get_seconds(e_str)
-                if end_s > start_s:
-                    parsed.append((start_s, end_s))
+        parsed = await parse_manual_ranges(ranges_str)
         if parsed:
             return parsed, False
 
-    cap = cv2.VideoCapture(file_path)
-    fps = 25.0
-    total_frames = 0
-    if cap.isOpened():
-        raw_fps = cap.get(cv2.CAP_PROP_FPS)
-        if raw_fps and raw_fps > 1:
-            fps = float(raw_fps)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        cap.release()
-
-    duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
+    info = media_info or _probe_media_info(file_path)
+    duration_sec = float(info.get("duration_sec") or 0.0)
     if duration_sec > AUTO_SPLIT_THRESHOLD_SEC:
         chunks = []
         cur = 0.0
@@ -485,29 +550,31 @@ def Cleanup_Work_Dir(work_dir: str = Base_Dl_Dir):
 
 async def Mp3_Conv(File, start_sec: float = None, end_sec: float = None):
     base_no_ext, _ = os.path.splitext(File)
-    suffix = f"_{int(start_sec)}_{int(end_sec)}" if (start_sec is not None and end_sec is not None) else ""
+    suffix = f"_{start_sec:.2f}_{end_sec:.2f}" if (start_sec is not None and end_sec is not None) else ""
     Mp3_File = f"{base_no_ext}{suffix}_Conv.mp3"
     time_args = ""
     if start_sec is not None and end_sec is not None and end_sec > start_sec:
-        time_args = f"-ss {start_sec:.2f} -to {end_sec:.2f} "
-    await run_cmd(f'ffmpeg -y {time_args}-i "{File}" -vn -q:a 2 "{Mp3_File}"')
+        dur_sec = end_sec - start_sec
+        time_args = f"-ss {start_sec:.3f} -t {dur_sec:.3f} "
+    await run_cmd(f'ffmpeg -y -i "{File}" {time_args}-vn -q:a 2 "{Mp3_File}"')
     return Mp3_File
 
-async def Vid_Mk(Vid, Aud, out_path: str = None):
+async def Vid_Mk(Vid, Aud, out_path: str = None, fps: float = 25.0):
     base_no_ext, _ = os.path.splitext(Vid)
     Vid_Res = out_path or f"{base_no_ext}_Merged.mp4"
     has_aud = bool(Aud and os.path.exists(Aud) and os.path.getsize(Aud) > 0)
+    fps_arg = f"-r {fps:.4f} " if (fps and fps > 1.0) else ""
 
     if FFMPEG_USE_NVENC:
         if has_aud:
             gpu_cmd = (
-                f'ffmpeg -y -hwaccel cuda -i "{Vid}" -i "{Aud}" '
+                f'ffmpeg -y -hwaccel cuda {fps_arg}-i "{Vid}" -i "{Aud}" '
                 f'-c:v h264_nvenc -preset p4 -cq 23 -pix_fmt yuv420p '
-                f'-c:a aac -b:a 128k -map 0:v:0 -map 1:a:0 -shortest "{Vid_Res}"'
+                f'-c:a aac -b:a 128k -map 0:v:0 -map 1:a:0 "{Vid_Res}"'
             )
         else:
             gpu_cmd = (
-                f'ffmpeg -y -hwaccel cuda -i "{Vid}" '
+                f'ffmpeg -y -hwaccel cuda {fps_arg}-i "{Vid}" '
                 f'-c:v h264_nvenc -preset p4 -cq 23 -pix_fmt yuv420p "{Vid_Res}"'
             )
         try:
@@ -518,13 +585,13 @@ async def Vid_Mk(Vid, Aud, out_path: str = None):
 
     if has_aud:
         Cmd = (
-            f'ffmpeg -y -i "{Vid}" -i "{Aud}" '
+            f'ffmpeg -y {fps_arg}-i "{Vid}" -i "{Aud}" '
             f'-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p '
-            f'-c:a aac -b:a 128k -map 0:v:0 -map 1:a:0 -shortest "{Vid_Res}"'
+            f'-c:a aac -b:a 128k -map 0:v:0 -map 1:a:0 "{Vid_Res}"'
         )
     else:
         Cmd = (
-            f'ffmpeg -y -i "{Vid}" '
+            f'ffmpeg -y {fps_arg}-i "{Vid}" '
             f'-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "{Vid_Res}"'
         )
     await run_cmd(Cmd)
@@ -564,7 +631,7 @@ async def merge_parts_and_audio(part_mp4_paths: list, orig_video_path: str, work
         if aud_full_path and os.path.exists(aud_full_path) and os.path.getsize(aud_full_path) > 0:
             await run_cmd(
                 f'ffmpeg -y -i "{video_only_path}" -i "{aud_full_path}" '
-                f'-c:v copy -c:a aac -b:a 128k -map 0:v:0 -map 1:a:0 -shortest "{final_out_path}"'
+                f'-c:v copy -c:a aac -b:a 128k -map 0:v:0 -map 1:a:0 "{final_out_path}"'
             )
         else:
             shutil.move(video_only_path, final_out_path)
@@ -1091,10 +1158,11 @@ async def inspect_single_part(
     replied,
     last_edit_ref: list,
     part_label: str = "",
+    media_info: dict = None,
 ):
     """
     المرحلة 1/3 + فحص الجندر لجزء واحد فقط، ثم تفريغ النموذج بالكامل بعد الفحص
-    وإرجاع بيانات الجزء جاهزة للفرز والبلور والدمج.
+    وإرجاع بيانات الجزء جاهزة للفرز والبلور.
     """
     cap = cv2.VideoCapture(file_path)
     if not cap.isOpened():
@@ -1111,19 +1179,20 @@ async def inspect_single_part(
     candidates = []
 
     try:
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        if not fps or fps <= 1:
+        info = media_info or _probe_media_info(file_path)
+        fps = float(info.get("fps") or cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        if fps <= 1.0:
             fps = 25.0
         progress_step = max(1, int(round(fps)))
 
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        duration_sec = total_frames / fps if total_frames > 0 else 0.0
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        total_frames = int(info.get("nb_frames") or cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration_sec = float(info.get("duration_sec") or (total_frames / fps if total_frames > 0 else 0.0))
+        width = int(info.get("width") or cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(info.get("height") or cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
 
         has_bounds = (start_sec is not None and end_sec is not None and end_sec > start_sec)
-        start_f = max(1, int(start_sec * fps)) if has_bounds else 1
-        end_f = int(end_sec * fps) if has_bounds else (total_frames if total_frames > 0 else None)
+        start_f = max(1, int(round(start_sec * fps))) if has_bounds else 1
+        end_f = int(round(end_sec * fps)) if has_bounds else None
 
         use_gender_filter = (gender_filter in ("male", "female")) and (mivolo_predictor is not None)
         ask_for_all_objects = (gender_filter == "all")
@@ -1151,9 +1220,11 @@ async def inspect_single_part(
             if has_bounds and end_f is not None and ret_num >= end_f:
                 break
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None or getattr(frame, "size", 0) == 0:
                 break
             ret_num += 1
+            if width <= 0 or height <= 0:
+                height, width = frame.shape[:2]
 
             cut_now, prev_hist = is_scene_cut(prev_hist, frame)
             if cut_now:
@@ -1361,9 +1432,15 @@ async def inspect_single_part(
             else:
                 last_tracked_records = None
 
-        # تفريغ نموذج YOLO بالكامل بعد انتهاء فحص هذا الجزء
         del yolo_net
         unload_yolo_model(f"{prefix_part}after_inspect", silent=False)
+
+        actual_inspected_frames = max(0, ret_num - (start_f - 1 if has_bounds and start_f > 1 else 0))
+        print(
+            f"📊 [INSPECT DONE] {prefix_part}inspected_frames={actual_inspected_frames}, "
+            f"fps={fps:.3f}, est_sec={actual_inspected_frames/fps:.2f}s",
+            flush=True,
+        )
 
         max_gap_frames = max(2, int(round(fps * 1.0)))
 
@@ -1431,6 +1508,7 @@ async def inspect_single_part(
             "fps": fps,
             "width": width,
             "height": height,
+            "duration_sec": duration_sec,
             "last_frame_num": ret_num,
             "frame_records": frame_records,
             "raw_frames_cache": raw_frames_cache,
@@ -1458,7 +1536,7 @@ async def sort_all_parts_results(
     replied,
     last_edit_ref: list,
 ):
-    """فرز نتائج فحوصات جميع الأجزاء أمام المستخدم وإرجاع القرارات لكل جزء."""
+    """فرز نتائج فحوصات جميع الأجزاء/النطاقات أمام المستخدم وإرجاع القرارات لكل جزء."""
     use_gender_filter = (gender_filter in ("male", "female")) and (mivolo_predictor is not None)
     cap = cv2.VideoCapture(file_path)
     if not cap.isOpened():
@@ -1471,7 +1549,7 @@ async def sort_all_parts_results(
         total_items_est = sum(len(p["candidates"]) for p in parts_data)
         await safe_edit_text(
             replied,
-            f"🗂️ بدء فرز نتائج الفحوصات ({total_items_est} عنصر عبر {len(parts_data)} جزء)...",
+            f"🗂️ بدء فرز نتائج الفحوصات ({total_items_est} عنصر عبر {len(parts_data)} نطاق/جزء)...",
             last_edit_ref,
             force=True,
         )
@@ -1637,7 +1715,7 @@ async def sort_all_parts_results(
 
                 if use_gender_filter:
                     question = (
-                        f"{prefix_part}📊 الفرز: `( #{shown_counter} | متبقي في الجزء: {remaining_in_part} )`\n"
+                        f"{prefix_part}📊 الفرز: `( #{shown_counter} | متبقي في النطاق: {remaining_in_part} )`\n"
                         f"🟡 **العنصر الحالي هو المظلل بالأصفر** (مع حواف حمراء).\n"
                         f"🔎 ظهر عنصر بنتيجة **{gender_filter}** (ثقة `{cur_cand['conf']:.2f}` عند `{cur_sample['sec']}s`).\n"
                         f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`{other_note}\n"
@@ -1645,7 +1723,7 @@ async def sort_all_parts_results(
                     )
                 else:
                     question = (
-                        f"{prefix_part}📊 الفرز: `( #{shown_counter} | متبقي في الجزء: {remaining_in_part} )`\n"
+                        f"{prefix_part}📊 الفرز: `( #{shown_counter} | متبقي في النطاق: {remaining_in_part} )`\n"
                         f"🟡 **العنصر الحالي هو المظلل بالأصفر** (مع حواف حمراء).\n"
                         f"🎯 عنصر مكتشف (`ID: {disp_id}`) عند الثانية `{cur_sample['sec']}s`.\n"
                         f"⏱️ مدة وجوده: `{start_sec_str} - {end_sec_str}`{other_note}\n"
@@ -1761,7 +1839,6 @@ async def sort_all_parts_results(
                             })
                             existing_keys_after.add(g_key)
 
-            # تحرير المعاينات والكاش بعد فرز هذا الجزء وقبل بدء البلور
             p_data["candidates"].clear()
             p_data["raw_frames_cache"].clear()
             raw_frames_cache.clear()
@@ -1779,6 +1856,233 @@ async def sort_all_parts_results(
             cap.release()
         release_memory("sorting_all_parts_done", unload_model=False)
 
+async def blur_full_video_with_ranges(
+    file_path: str,
+    media_info: dict,
+    parts_data: list,
+    approved_by_part: list,
+    full_blur_by_part: list,
+    ksize: int,
+    replied,
+    last_edit_ref: list,
+    out_mp4_path: str,
+):
+    """
+    يمر على الفيديو الكامل من أوله لآخره دون قص:
+    - داخل الرينجات المحددة: يطبق البلور الموضعي أو الكامل حسب قرارات الفرز.
+    - خارج الرينجات المحددة: يبقي الفريم كما هو من الفيديو الأصلي.
+    - يركّب الصوت الكامل الأصلي للفيديو.
+    """
+    cap = cv2.VideoCapture(file_path)
+    if not cap.isOpened():
+        raise ValueError("تعذر فتح ملف الفيديو أثناء مرحلة البلور.")
+
+    base_no_ext, _ = os.path.splitext(out_mp4_path)
+    raw_out_path = f"{base_no_ext}_RawBlur.avi"
+    aud_path = None
+    out = None
+    buffer = []
+
+    try:
+        fps = float(media_info.get("fps") or cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        if fps <= 1.0:
+            fps = 25.0
+        width = int(media_info.get("width") or cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(media_info.get("height") or cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        duration_sec = float(media_info.get("duration_sec") or 0.0)
+        if duration_sec <= 0.0:
+            raw_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            duration_sec = (raw_total / fps) if raw_total > 0 else 0.0
+
+        # تجميع بيانات كل نطاق (start_f, end_f, frame_records, approved_tids, full_blur_frames)
+        range_entries = []
+        for idx, p_data in enumerate(parts_data):
+            s_f = int(p_data.get("start_f") or 1)
+            e_f = p_data.get("end_f")
+            range_entries.append({
+                "start_f": s_f,
+                "end_f": int(e_f) if e_f is not None else 10**12,
+                "frame_records": p_data.get("frame_records") or {},
+                "approved_tids": approved_by_part[idx] if idx < len(approved_by_part) else set(),
+                "full_blur_frames": full_blur_by_part[idx] if idx < len(full_blur_by_part) else set(),
+            })
+
+        def _find_active_range(f_num: int):
+            for r in range_entries:
+                if r["start_f"] <= f_num <= r["end_f"]:
+                    return r
+            return None
+
+        fourcc = cv2.VideoWriter_fourcc(*'MJPG')
+        out = cv2.VideoWriter(raw_out_path, fourcc, fps, (width, height))
+        if not out.isOpened():
+            raise RuntimeError("تعذر فتح VideoWriter لكتابة الفيديو المؤقت.")
+
+        progress_step = max(1, int(round(fps)))
+        pre_roll_frames = max(4, int(round(fps * 0.25)))
+        max_hold_frames = max(4, int(round(fps * 0.25)))
+        last_alpha = np.zeros((height, width), dtype=np.float32)
+        hold_counter = 0
+        written_frames_cnt = 0
+        ret_num = 0
+
+        def write_buffered_item(item):
+            nonlocal written_frames_cnt
+            buf_f_num, buf_frame, buf_alpha, buf_full_blur = item
+            if buf_frame.shape[1] != width or buf_frame.shape[0] != height:
+                buf_frame = cv2.resize(buf_frame, (width, height), interpolation=cv2.INTER_LINEAR)
+
+            if buf_full_blur:
+                blurred_full = apply_full_frame_blur(buf_frame, ksize)
+                if blurred_full.shape[1] != width or blurred_full.shape[0] != height:
+                    blurred_full = cv2.resize(blurred_full, (width, height), interpolation=cv2.INTER_LINEAR)
+                out.write(blurred_full)
+                written_frames_cnt += 1
+                return
+
+            if buf_alpha.shape[1] != width or buf_alpha.shape[0] != height:
+                buf_alpha = cv2.resize(buf_alpha, (width, height), interpolation=cv2.INTER_LINEAR)
+
+            if np.any(buf_alpha > 0.01):
+                merged = apply_local_roi_blur(buf_frame, buf_alpha, ksize)
+                if merged.shape[1] != width or merged.shape[0] != height:
+                    merged = cv2.resize(merged, (width, height), interpolation=cv2.INTER_LINEAR)
+                out.write(merged)
+            else:
+                out.write(buf_frame)
+            written_frames_cnt += 1
+
+        while True:
+            ret, frame = cap.read()
+            if not ret or frame is None or getattr(frame, "size", 0) == 0:
+                break
+            ret_num += 1
+
+            if width <= 0 or height <= 0:
+                height, width = frame.shape[:2]
+            if frame.shape[1] != width or frame.shape[0] != height:
+                frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+
+            if ret_num % progress_step == 0 and duration_sec > 0:
+                cur_sec = min(ret_num / fps, duration_sec)
+                await safe_edit_text(
+                    replied,
+                    f"🎬 تطبيق البلور على النطاقات المحددة وحفظ الفيديو كاملاً... `{fmt_clock(cur_sec)}-{fmt_clock(duration_sec)}`",
+                    last_edit_ref,
+                )
+
+            active_rng = _find_active_range(ret_num)
+            is_full_blur_here = False
+            alpha = np.zeros((height, width), dtype=np.float32)
+
+            if active_rng is not None:
+                is_full_blur_here = ret_num in active_rng["full_blur_frames"]
+                records = active_rng["frame_records"].get(ret_num)
+                approved_tids = active_rng["approved_tids"]
+
+                if records:
+                    combined_small = None
+                    for tid, _is_untracked, bin_mask in records:
+                        if tid in approved_tids:
+                            if bin_mask.ndim > 2:
+                                bin_mask = bin_mask[..., 0]
+                            if combined_small is None:
+                                combined_small = bin_mask.astype(np.uint8).copy()
+                            else:
+                                if bin_mask.shape != combined_small.shape:
+                                    bin_mask_resized = cv2.resize(
+                                        bin_mask.astype(np.uint8),
+                                        (combined_small.shape[1], combined_small.shape[0]),
+                                        interpolation=cv2.INTER_NEAREST
+                                    )
+                                else:
+                                    bin_mask_resized = bin_mask.astype(np.uint8)
+                                combined_small = np.maximum(combined_small, bin_mask_resized)
+
+                    if combined_small is not None and np.any(combined_small > 0):
+                        current_mask = cv2.resize(
+                            combined_small.astype(np.float32),
+                            (width, height),
+                            interpolation=cv2.INTER_LINEAR
+                        )
+                        hold_counter = max_hold_frames
+                        alpha = refine_person_mask(current_mask)
+                        if last_alpha.shape != alpha.shape:
+                            last_alpha = cv2.resize(last_alpha, (width, height), interpolation=cv2.INTER_LINEAR)
+                        alpha = np.maximum(alpha, last_alpha * 0.7)
+                        last_alpha = alpha
+
+                        buf_len = len(buffer)
+                        lookback = min(pre_roll_frames, buf_len)
+                        for i in range(1, lookback + 1):
+                            idx = buf_len - i
+                            back_weight = max(0.35, 1.0 - (i / (pre_roll_frames + 1)) * 0.65)
+                            prev_f_num, prev_f, prev_a, prev_fb = buffer[idx]
+                            if prev_a.shape != alpha.shape:
+                                prev_a = cv2.resize(prev_a, (width, height), interpolation=cv2.INTER_LINEAR)
+                            updated_a = np.maximum(prev_a, alpha * back_weight)
+                            buffer[idx] = (prev_f_num, prev_f, updated_a, prev_fb)
+                    elif hold_counter > 0:
+                        hold_counter -= 1
+                        decay = (hold_counter + 1) / (max_hold_frames + 1)
+                        if last_alpha.shape != (height, width):
+                            last_alpha = cv2.resize(last_alpha, (width, height), interpolation=cv2.INTER_LINEAR)
+                        alpha = last_alpha * decay
+                        last_alpha = alpha
+                    else:
+                        last_alpha = alpha
+                elif hold_counter > 0:
+                    hold_counter -= 1
+                    decay = (hold_counter + 1) / (max_hold_frames + 1)
+                    if last_alpha.shape != (height, width):
+                        last_alpha = cv2.resize(last_alpha, (width, height), interpolation=cv2.INTER_LINEAR)
+                    alpha = last_alpha * decay
+                    last_alpha = alpha
+                else:
+                    last_alpha = alpha
+            else:
+                hold_counter = 0
+                last_alpha = alpha
+
+            buffer.append((ret_num, frame, alpha, is_full_blur_here))
+            while len(buffer) > pre_roll_frames + 1:
+                write_buffered_item(buffer.pop(0))
+
+        while buffer:
+            write_buffered_item(buffer.pop(0))
+
+        out.release()
+        out = None
+
+        print(
+            f"🎬 [FULL-VIDEO RANGES BLUR DONE] written_frames={written_frames_cnt}, "
+            f"fps={fps:.3f}, out_sec={written_frames_cnt/fps:.2f}s",
+            flush=True,
+        )
+
+        if not os.path.exists(raw_out_path) or os.path.getsize(raw_out_path) == 0 or written_frames_cnt == 0:
+            raise RuntimeError("فشل إنشاء ملف الفيديو المؤقت أو أنه فارغ.")
+
+        try:
+            aud_path = await Mp3_Conv(file_path)
+        except Exception:
+            aud_path = None
+
+        await Vid_Mk(raw_out_path, aud_path, out_path=out_mp4_path, fps=fps)
+        return out_mp4_path
+    finally:
+        if cap is not None:
+            cap.release()
+        if out is not None:
+            out.release()
+        buffer.clear()
+        _safe_remove_file(raw_out_path)
+        _safe_remove_file(aud_path)
+        for p_data in parts_data:
+            p_data.get("frame_records", {}).clear()
+            p_data.get("scene_cut_frames", set()).clear()
+        release_memory("ranges_full_blur_done", unload_model=False)
+
 async def blur_single_part(
     file_path: str,
     part_data: dict,
@@ -1788,7 +2092,7 @@ async def blur_single_part(
     replied,
     last_edit_ref: list,
 ):
-    """بلور جزء واحد بناءً على قرارات الفرز وإرجاع مسار ملف الجزء المبلور (.mp4)."""
+    """بلور جزء واحد (يُستخدم عند تقسيم الفيديو الكامل لأجزاء > 10 دقائق) وإرجاع مسار ملف الجزء المبلور (.mp4)."""
     cap = cv2.VideoCapture(file_path)
     if not cap.isOpened():
         raise ValueError("تعذر فتح ملف الفيديو أثناء مرحلة البلور.")
@@ -1802,19 +2106,21 @@ async def blur_single_part(
     buffer = []
 
     try:
-        fps = part_data["fps"]
-        width = part_data["width"]
-        height = part_data["height"]
-        has_bounds = part_data["has_bounds"]
-        start_f = part_data["start_f"]
+        fps = float(part_data["fps"] or 25.0)
+        width = int(part_data["width"])
+        height = int(part_data["height"])
+        has_bounds = bool(part_data["has_bounds"])
+        start_f = int(part_data["start_f"])
         end_f = part_data["end_f"]
         frame_records = part_data["frame_records"]
         part_label = part_data.get("part_label") or ""
         prefix_part = f"[{part_label}] " if part_label else ""
 
         progress_step = max(1, int(round(fps)))
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
+        duration_sec = float(part_data.get("duration_sec") or 0.0)
+        if duration_sec <= 0.0:
+            raw_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            duration_sec = (raw_total / fps) if raw_total > 0 else 0.0
 
         if has_bounds and start_f > 1:
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_f - 1)
@@ -1831,8 +2137,10 @@ async def blur_single_part(
         max_hold_frames = max(4, int(round(fps * 0.25)))
         last_alpha = np.zeros((height, width), dtype=np.float32)
         hold_counter = 0
+        written_frames_cnt = 0
 
         def write_buffered_item(item):
+            nonlocal written_frames_cnt
             buf_f_num, buf_frame, buf_alpha = item
             if buf_frame.shape[1] != width or buf_frame.shape[0] != height:
                 buf_frame = cv2.resize(buf_frame, (width, height), interpolation=cv2.INTER_LINEAR)
@@ -1842,6 +2150,7 @@ async def blur_single_part(
                 if blurred_full.shape[1] != width or blurred_full.shape[0] != height:
                     blurred_full = cv2.resize(blurred_full, (width, height), interpolation=cv2.INTER_LINEAR)
                 out.write(blurred_full)
+                written_frames_cnt += 1
                 return
 
             if buf_alpha.shape[1] != width or buf_alpha.shape[0] != height:
@@ -1854,12 +2163,13 @@ async def blur_single_part(
                 out.write(merged)
             else:
                 out.write(buf_frame)
+            written_frames_cnt += 1
 
         while True:
             if has_bounds and end_f is not None and ret_num >= end_f:
                 break
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None or getattr(frame, "size", 0) == 0:
                 break
             ret_num += 1
 
@@ -1948,19 +2258,27 @@ async def blur_single_part(
         out.release()
         out = None
 
-        if not os.path.exists(raw_out_path) or os.path.getsize(raw_out_path) == 0:
+        actual_sec = written_frames_cnt / fps
+        print(
+            f"🎬 [BLUR DONE] {prefix_part}written_frames={written_frames_cnt}, "
+            f"fps={fps:.3f}, out_sec={actual_sec:.2f}s",
+            flush=True,
+        )
+
+        if not os.path.exists(raw_out_path) or os.path.getsize(raw_out_path) == 0 or written_frames_cnt == 0:
             raise RuntimeError("فشل إنشاء ملف الفيديو المؤقت أو أنه فارغ.")
 
         try:
-            aud_path = await Mp3_Conv(
-                file_path,
-                start_sec=part_data["start_sec"] if has_bounds else None,
-                end_sec=part_data["end_sec"] if has_bounds else None,
-            )
+            if has_bounds:
+                part_start_s = float(part_data["start_sec"])
+                part_end_s = part_start_s + actual_sec
+                aud_path = await Mp3_Conv(file_path, start_sec=part_start_s, end_sec=part_end_s)
+            else:
+                aud_path = await Mp3_Conv(file_path)
         except Exception:
             aud_path = None
 
-        await Vid_Mk(raw_out_path, aud_path, out_path=part_mp4_path)
+        await Vid_Mk(raw_out_path, aud_path, out_path=part_mp4_path, fps=fps)
         return part_mp4_path
     finally:
         if cap is not None:
@@ -1987,24 +2305,38 @@ async def Process_Full_Pipeline(
     gender_filter="all",
 ):
     """
-    1) تقسيم المقطع إن زاد عن 10 دقائق
-    2) فحص الأجزاء
-    3) فرز نتائج الفحوصات
-    4) بلور لكل جزء
-    5) دمج الأجزاء وإرجاع النتيجة النهائية
+    - إذا تم تحديد Ranges: يفحص ويفرز داخل تلك النطاقات فقط، ثم يطبّق البلور على تلك النطاقات فقط مع بقاء باقي الفيديو كاملاً كما هو وصوته الأصلي كاملاً.
+    - إذا كان Full Vid: يقسّم تلقائياً كل 10 دقائق إن زاد عن 10 دقائق، ثم يفحص ويفرز ويبْلر ويدمج.
     """
     ksize = odd_blur_size(BlurRate)
     last_edit_ref = [0.0]
     pipeline_start = time.perf_counter()
 
-    # 1) تقسيم المقطع إن زاد عن 10 دقائق
-    effective_ranges, auto_split = await build_effective_ranges(file_path, isfull, Ranges)
+    media_info = _probe_media_info(file_path)
+    print(
+        f"🎥 [INPUT MEDIA] dur={media_info['duration_sec']:.2f}s ({fmt_clock(media_info['duration_sec'])}) | "
+        f"fps={media_info['fps']:.3f} | size={media_info['width']}x{media_info['height']} | "
+        f"nb_frames={media_info['nb_frames']}",
+        flush=True,
+    )
+
+    is_ranges_mode = (not isfull) and bool(Ranges and Ranges.strip())
+    effective_ranges, auto_split = await build_effective_ranges(file_path, isfull, Ranges, media_info=media_info)
+
     if effective_ranges:
-        part_specs = [(s_sec, e_sec, f"جزء {i}/{len(effective_ranges)}") for i, (s_sec, e_sec) in enumerate(effective_ranges, start=1)]
+        label_prefix = "نطاق" if is_ranges_mode else "جزء"
+        part_specs = [(s_sec, e_sec, f"{label_prefix} {i}/{len(effective_ranges)}") for i, (s_sec, e_sec) in enumerate(effective_ranges, start=1)]
     else:
         part_specs = [(None, None, "")]
 
-    if auto_split and len(part_specs) > 1:
+    if is_ranges_mode and len(part_specs) > 1:
+        await safe_edit_text(
+            replied,
+            f"🎯 تم تحديد {len(part_specs)} نطاق للفحص والبلور؛ باقي الفيديو سيبقى كما هو. جاري فحص النطاقات...",
+            last_edit_ref,
+            force=True,
+        )
+    elif auto_split and len(part_specs) > 1:
         await safe_edit_text(
             replied,
             f"✂️ المقطع أطول من 10 دقائق؛ تم تقسيمه تلقائياً إلى {len(part_specs)} أجزاء (كل جزء 10 دقائق). جاري الفحص...",
@@ -2014,8 +2346,9 @@ async def Process_Full_Pipeline(
 
     parts_data = []
     blurred_part_files = []
+    final_merged_path = None
     try:
-        # 2) فحص الأجزاء
+        # 1) فحص الأجزاء / النطاقات
         for s_sec, e_sec, p_label in part_specs:
             p_info = await inspect_single_part(
                 file_path=file_path,
@@ -2025,10 +2358,11 @@ async def Process_Full_Pipeline(
                 replied=replied,
                 last_edit_ref=last_edit_ref,
                 part_label=p_label,
+                media_info=media_info,
             )
             parts_data.append(p_info)
 
-        # 3) فرز نتائج الفحوصات
+        # 2) فرز نتائج الفحوصات
         approved_by_part, full_blur_by_part = await sort_all_parts_results(
             client=client,
             chat_id=chat_id,
@@ -2041,40 +2375,60 @@ async def Process_Full_Pipeline(
             last_edit_ref=last_edit_ref,
         )
 
-        # 4) بلور لكل جزء
-        for p_idx, p_info in enumerate(parts_data):
-            p_label = p_info.get("part_label") or ""
-            prefix_part = f"[{p_label}] " if p_label else ""
-            await safe_edit_text(
-                replied,
-                f"🌫️ {prefix_part}بدء بلور الجزء ({p_idx + 1}/{len(parts_data)})...",
-                last_edit_ref,
-                force=True,
-            )
-            part_blurred_path = await blur_single_part(
+        # 3) البلور والدمج
+        if is_ranges_mode:
+            final_merged_path = os.path.join(work_dir, f"ranges_full_video_{uuid.uuid4().hex[:8]}.mp4")
+            await blur_full_video_with_ranges(
                 file_path=file_path,
-                part_data=p_info,
-                approved_tids=approved_by_part[p_idx],
-                full_blur_frames=full_blur_by_part[p_idx],
+                media_info=media_info,
+                parts_data=parts_data,
+                approved_by_part=approved_by_part,
+                full_blur_by_part=full_blur_by_part,
                 ksize=ksize,
                 replied=replied,
                 last_edit_ref=last_edit_ref,
+                out_mp4_path=final_merged_path,
             )
-            blurred_part_files.append(part_blurred_path)
+        else:
+            for p_idx, p_info in enumerate(parts_data):
+                p_label = p_info.get("part_label") or ""
+                prefix_part = f"[{p_label}] " if p_label else ""
+                await safe_edit_text(
+                    replied,
+                    f"🌫️ {prefix_part}بدء بلور الجزء ({p_idx + 1}/{len(parts_data)})...",
+                    last_edit_ref,
+                    force=True,
+                )
+                part_blurred_path = await blur_single_part(
+                    file_path=file_path,
+                    part_data=p_info,
+                    approved_tids=approved_by_part[p_idx],
+                    full_blur_frames=full_blur_by_part[p_idx],
+                    ksize=ksize,
+                    replied=replied,
+                    last_edit_ref=last_edit_ref,
+                )
+                blurred_part_files.append(part_blurred_path)
 
-        # 5) دمج الأجزاء
-        await safe_edit_text(
-            replied,
-            f"🔗 جاري دمج {len(blurred_part_files)} جزء وتجهيز النتيجة النهائية...",
-            last_edit_ref,
-            force=True,
+            await safe_edit_text(
+                replied,
+                f"🔗 جاري دمج {len(blurred_part_files)} جزء وتجهيز النتيجة النهائية...",
+                last_edit_ref,
+                force=True,
+            )
+            final_merged_path = await merge_parts_and_audio(blurred_part_files, file_path, work_dir)
+
+        out_info = _probe_media_info(final_merged_path)
+        print(
+            f"✅ [OUTPUT MEDIA] dur={out_info['duration_sec']:.2f}s ({fmt_clock(out_info['duration_sec'])}) | "
+            f"fps={out_info['fps']:.3f} | size={out_info['width']}x{out_info['height']}",
+            flush=True,
         )
-        final_merged_path = await merge_parts_and_audio(blurred_part_files, file_path, work_dir)
         total_elapsed = time.perf_counter() - pipeline_start
         return final_merged_path, total_elapsed
     finally:
         for p in blurred_part_files:
-            if p != locals().get("final_merged_path"):
+            if p != final_merged_path:
                 _safe_remove_file(p)
         for p_info in parts_data:
             p_info.get("frame_records", {}).clear()
@@ -2177,13 +2531,13 @@ async def _text_handler(client, message):
     elif text == 'Ranges':
         cfg['isfull'] = False
         await message.reply_text(
-            "أرسل الآن النطاقات الزمنية في رسالة واحدة مباشرة:\nمثال:\n`00:00-10:00 10:00-20:00 20:00-30:00 30:00-40:00`",
+            "أرسل الآن النطاقات الزمنية في رسالة واحدة مباشرة (سيتم الفحص والبلور داخلها فقط مع بقاء باقي الفيديو كما هو):\nمثال:\n`00:00-00:25 4:15-4:32 6:07-6:24 7:45-7:54 8:04-8:20`",
             reply_markup=ReplyKeyboardMarkup([[KeyboardButton("إلغاء")]], resize_keyboard=True)
         )
     elif not cfg['isfull'] and '-' in text:
         cfg['Ranges'] = text
         await message.reply_text(
-            "✅ تم حفظ النطاقات بنجاح وسيتم فحصها وفرزها ثم بلورها ودمجها في نتيجة واحدة. أرسل الفيديو الآن!",
+            "✅ تم حفظ النطاقات بنجاح؛ سيتم الفحص والفرز والبلور داخلها فقط بينما يبقى باقي الفيديو كما هو. أرسل الفيديو الآن!",
             reply_markup=ReplyKeyboardMarkup([
                 [KeyboardButton("Full Vid"), KeyboardButton("Ranges")]
             ], resize_keyboard=True)
@@ -2201,7 +2555,7 @@ async def _video_handler(client, message):
 
     user_dir = os.path.join(Base_Dl_Dir, f"{Bot_Identifier}_{user_id}")
     await Create_Dir(user_dir)
-    replied = await message.reply_text('🚀 جاري تحميل الفيديو وبدء مسار التقسيم والفحص والفرز والبلور والدمج...')
+    replied = await message.reply_text('🚀 جاري تحميل الفيديو وبدء مسار الفحص والفرز والبلور...')
 
     vid_path = None
     final_result_path = None
@@ -2222,7 +2576,7 @@ async def _video_handler(client, message):
         )
         time_str = format_elapsed_min_sec(elapsed_sec)
         await replied.edit_text(
-            f"✅ تمت العملية الكاملة (فحص، فرز، بلور، ودمج) بنجاح!\n⏱️ الوقت الكلي: `{time_str}`"
+            f"✅ تمت العملية الكاملة بنجاح!\n⏱️ الوقت الكلي: `{time_str}`"
         )
         await message.reply_video(final_result_path)
         succeeded = True
@@ -2242,7 +2596,7 @@ async def _video_handler(client, message):
 def main():
     Cleanup_Work_Dir(Base_Dl_Dir)
     bot.start()
-    print("✅ Pro Segmentation Bot (Split >10m -> Inspect -> Sort -> Blur Parts -> Merge -> Send) is ONLINE!", flush=True)
+    print("✅ Pro Segmentation Bot is ONLINE!", flush=True)
     try:
         idle()
     finally:
