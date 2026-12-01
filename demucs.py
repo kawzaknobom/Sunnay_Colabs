@@ -17,6 +17,7 @@ Admin_Id = int(os.getenv('Admin_Id', '0'))
 from pyrogram import Client, filters, idle
 from pyrogram.errors import FloodWait
 from pyrogram.types import KeyboardButton, ReplyKeyboardMarkup
+from pathlib import Path
 import audioread
 import cv2
 import torch
