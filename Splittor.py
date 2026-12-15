@@ -1,4 +1,4 @@
-import nest_asyncio, os, asyncio, gc
+import nest_asyncio, os, re, asyncio, gc
 nest_asyncio.apply()
 
 #########################################################
@@ -18,16 +18,20 @@ Api_Hash = '3600ce5f8f9b9e18cba0f318fa0e3600'
 
 
 def normalize_colab_text(raw_text: str) -> str:
-    """معالجة النص القادم من حقل الإدخال (placeholder) في Colab وتحويل فواصل الأسطر النصية."""
+    """معالجة النص القادم من Colab وتنظيف فواصل الأسطر المضاعفة."""
     if not raw_text:
         return ""
-    return (
+    text = (
         raw_text
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
         .replace("\\r\\n", "\n")
         .replace("\\n", "\n")
         .replace("\\t", "\t")
-        .strip()
     )
+    # تقليص الأسطر الفارغة الزائدة (3 أسطر أو أكثر -> سطر فارغ واحد)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def Pyrogram_Client(bot_token):
