@@ -6,7 +6,12 @@ nest_asyncio.apply()
 Bot_Token = os.getenv('TOKEN')
 Admin_Id = int(os.getenv('Admin_Id') or '0')
 Splittor = os.getenv('splittor') or '♦️'
-Raw_Text = os.getenv('TEXT') or os.getenv('Text') or os.getenv('text') or ''
+File_Name = (
+    os.getenv('FILE_NAME')
+    or os.getenv('File_Name')
+    or os.getenv('file_name')
+    or ''
+).strip()
 Channel_Username = (
     os.getenv('CHANNEL')
     or os.getenv('Channel')
@@ -34,6 +39,33 @@ Api_Id = 15952578
 Api_Hash = '3600ce5f8f9b9e18cba0f318fa0e3600'
 
 
+def resolve_txt_filename(raw_name: str) -> str:
+    """تنظيف اسم الملف والتأكد من أنه ينتهي بالامتداد .txt."""
+    if not raw_name:
+        return ""
+    name = raw_name.strip().strip('"').strip("'")
+    if not name:
+        return ""
+    if not name.lower().endswith('.txt'):
+        name = f"{name}.txt"
+    return name
+
+
+def load_text_from_file(raw_name: str):
+    """قراءة النص من ملف txt وإرجاع (المحتوى، اسم الملف، رسالة الخطأ)."""
+    file_path = resolve_txt_filename(raw_name)
+    if not file_path:
+        return "", "", "⚠️ المتغير البيئي FILE_NAME فارغ، لم يتم تحديد اسم ملف txt."
+    if not os.path.isfile(file_path):
+        return "", file_path, f"❌ الملف غير موجود: `{file_path}`"
+    try:
+        with open(file_path, 'r', encoding='utf-8-sig') as f:
+            content = f.read()
+        return content, file_path, ""
+    except Exception as e:
+        return "", file_path, f"❌ تعذر قراءة الملف `{file_path}`:\n{str(e)[:500]}"
+
+
 def normalize_channel_username(raw_channel: str) -> str:
     """توحيد صيغة معرف القناة ليبدأ بـ @ أو إرجاع نص فارغ إذا لم يُحدد."""
     if not raw_channel:
@@ -50,7 +82,7 @@ def normalize_channel_username(raw_channel: str) -> str:
 
 
 def normalize_colab_text(raw_text: str) -> str:
-    """معالجة النص القادم من Colab وتنظيف فواصل الأسطر المضاعفة."""
+    """معالجة النص وتنظيف فواصل الأسطر المضاعفة."""
     if not raw_text:
         return ""
     text = (
@@ -155,9 +187,14 @@ async def start_bot_async():
         print("❌ خطأ: المتغير البيئي Admin_Id غير موجود أو يساوي 0.")
         return
 
-    text_content = normalize_colab_text(Raw_Text)
+    raw_text, resolved_file, load_err = load_text_from_file(File_Name)
+    if load_err:
+        print(load_err)
+        return
+
+    text_content = normalize_colab_text(raw_text)
     if not text_content:
-        print("⚠️ المتغير البيئي TEXT فارغ، لا يوجد نص لإرساله.")
+        print(f"⚠️ الملف `{resolved_file}` فارغ، لا يوجد نص لإرساله.")
         return
 
     parts = [p.strip() for p in text_content.split(Splittor) if p.strip()]
@@ -184,11 +221,15 @@ async def start_bot_async():
             target_label = "الخاص (المستخدم)"
 
         total = len(parts)
-        print(f"✅ تم تشغيل البوت. جارِ إرسال {total} رسالة إلى {target_label} بالفاصل ({Splittor})...")
+        print(
+            f"✅ تم تشغيل البوت وقراءة الملف `{resolved_file}`. "
+            f"جارِ إرسال {total} رسالة إلى {target_label} بالفاصل ({Splittor})..."
+        )
 
         status_msg = await bot.send_message(
             Admin_Id,
             f"جارِ تقسيم النصوص وإرسالها الآن إلى {target_label} ☕...\n"
+            f"الملف: `{resolved_file}`\n"
             f"عدد الأجزاء: {total} (الفاصل: `{Splittor}`)"
         )
 
